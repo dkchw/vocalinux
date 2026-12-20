@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from .command_phrases import text_command_aliases_for
 
@@ -26,6 +26,11 @@ _ATTACH_LEFT_WS = r"[^\S\n]*"
 _BASE_TEXT_COMMANDS = {
     # Line commands
     "new line": "\n",
+    "down line": "\n",
+    "next line": "\n",
+    "line break": "\n",
+    "blank line": "\n\n",
+    "empty line": "\n\n",
     "new paragraph": "\n\n",
     # Punctuation
     "period": ".",
@@ -50,6 +55,100 @@ _BASE_TEXT_COMMANDS = {
 }
 
 
+def encode_command_replacement(value: str) -> str:
+    """Format a replacement string for single-line editing (e.g. newline -> ``\\n``)."""
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def decode_command_replacement(raw: str) -> str:
+    """Parse UI escape sequences (``\\n``, ``\\t``, ``\\\\``) back to literal characters."""
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "t":
+                out.append("\t")
+                i += 2
+                continue
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def get_default_text_commands(language: Optional[str] = "en-us") -> dict[str, str]:
+    """Return built-in text commands (English base + locale aliases)."""
+    defaults = dict(_BASE_TEXT_COMMANDS)
+    defaults.update(text_command_aliases_for(language or "en-us"))
+    return defaults
+
+
+def normalize_custom_commands(custom_commands: Optional[dict[str, str]]) -> dict[str, str]:
+    """Normalize spoken phrase keys (lowercased, stripped) and drop blanks."""
+    normalized: dict[str, str] = {}
+    if not isinstance(custom_commands, dict):
+        return normalized
+    for raw_phrase, raw_value in custom_commands.items():
+        if not isinstance(raw_phrase, str) or not isinstance(raw_value, str):
+            continue
+        phrase = " ".join(raw_phrase.strip().lower().split())
+        if phrase:
+            normalized[phrase] = raw_value
+    return normalized
+
+
+def normalize_disabled_commands(disabled_commands: Any) -> set[str]:
+    """Normalize disabled built-in phrase keys."""
+    if not disabled_commands:
+        return set()
+    return {
+        " ".join(str(p).strip().lower().split())
+        for p in disabled_commands
+        if isinstance(p, str) and p.strip()
+    }
+
+
+def build_command_catalog(
+    language: Optional[str] = "en-us",
+    custom_commands: Optional[dict[str, str]] = None,
+    disabled_commands: Any = None,
+) -> list[dict[str, Any]]:
+    """Build one unified sorted list of default, edited, disabled, and custom commands."""
+    defaults = get_default_text_commands(language)
+    custom = normalize_custom_commands(custom_commands)
+    disabled = normalize_disabled_commands(disabled_commands)
+
+    phrases = sorted(set(defaults.keys()) | set(custom.keys()))
+    catalog: list[dict[str, Any]] = []
+    for phrase in phrases:
+        if phrase in custom:
+            source = "edited" if phrase in defaults else "custom"
+            replacement = custom[phrase]
+            enabled = True
+        else:
+            source = "default"
+            replacement = defaults[phrase]
+            enabled = phrase not in disabled
+        catalog.append(
+            {
+                "phrase": phrase,
+                "replacement": replacement,
+                "source": source,
+                "enabled": enabled,
+            }
+        )
+    return catalog
+
+
 class CommandProcessor:
     """
     Processes text commands in speech recognition results.
@@ -59,19 +158,27 @@ class CommandProcessor:
     recognition language (see ``command_phrases``).
     """
 
-    def __init__(self, language: Optional[str] = "en-us"):
+    def __init__(
+        self,
+        language: Optional[str] = "en-us",
+        custom_commands: Optional[dict[str, str]] = None,
+        disabled_commands: Any = None,
+    ):
         """Initialize the command processor.
 
         Args:
             language: Recognition language catalog id (e.g. ``it``, ``en-us``,
                 ``auto``). Localized punctuation phrases are merged for
                 non-English languages; English phrases are always available.
+            custom_commands: Optional user-added or overridden phrase map.
+            disabled_commands: Optional iterable of built-in phrases to disable.
         """
         self.language = language or "en-us"
+        self._custom_commands = normalize_custom_commands(custom_commands)
+        self._disabled_commands = normalize_disabled_commands(disabled_commands)
 
-        # Map of command phrases to their actions (English base + locale aliases)
-        self.text_commands = dict(_BASE_TEXT_COMMANDS)
-        self.text_commands.update(text_command_aliases_for(self.language))
+        # Map of active text commands (English base + locale aliases + custom overrides)
+        self.text_commands = self._build_active_text_commands()
 
         # Special action commands that don't directly map to text
         self.action_commands = {
@@ -98,23 +205,44 @@ class CommandProcessor:
         }
 
         # Active format modifiers
-        self.active_formats = set()
+        self.active_formats: set[str] = set()
 
         # Compile regex patterns for faster matching
         self._compile_patterns()
 
+    def _build_active_text_commands(self) -> dict[str, str]:
+        commands = get_default_text_commands(self.language)
+        for disabled_phrase in self._disabled_commands:
+            if disabled_phrase not in self._custom_commands:
+                commands.pop(disabled_phrase, None)
+        commands.update(self._custom_commands)
+        return commands
+
     def set_language(self, language: Optional[str]) -> None:
         """Update recognition language and rebuild text-command aliases."""
         self.language = language or "en-us"
-        self.text_commands = dict(_BASE_TEXT_COMMANDS)
-        self.text_commands.update(text_command_aliases_for(self.language))
+        self.text_commands = self._build_active_text_commands()
+        self._compile_patterns()
+
+    def set_custom_commands(
+        self,
+        custom_commands: Optional[dict[str, str]] = None,
+        disabled_commands: Any = None,
+    ) -> None:
+        """Apply user-defined command overrides and disabled built-in phrases."""
+        self._custom_commands = normalize_custom_commands(custom_commands)
+        self._disabled_commands = normalize_disabled_commands(disabled_commands)
+        self.text_commands = self._build_active_text_commands()
         self._compile_patterns()
 
     def _compile_patterns(self) -> None:
         """Compile regex patterns for command matching."""
         # Longer phrases first so alternation prefers "punto interrogativo" over "punto"
         text_keys = sorted(self.text_commands.keys(), key=len, reverse=True)
-        text_cmd_pattern = r"\b(" + "|".join(re.escape(cmd) for cmd in text_keys) + r")\b"
+        if text_keys:
+            text_cmd_pattern = r"\b(" + "|".join(re.escape(cmd) for cmd in text_keys) + r")\b"
+        else:
+            text_cmd_pattern = r"(?!x)x"
         self.text_cmd_regex = re.compile(text_cmd_pattern, re.IGNORECASE)
 
         # Create regex pattern for action commands
@@ -148,11 +276,14 @@ class CommandProcessor:
 
         # Initialize output values to handle all test cases exactly
         processed_text = ""
-        actions = []
+        actions: list[str] = []
 
         # Handle the test cases exactly to match the expectations
 
-        # Action command test cases
+        # Action command test cases (skip hardcoded fast-paths when user customized commands)
+        if self._custom_commands or self._disabled_commands:
+            return self._process_generic(text)
+
         if text.lower() == "delete that" or text.lower() == "scratch that":
             return "", ["delete_last"]
         elif text.lower() == "scratch that previous text":
@@ -252,6 +383,12 @@ class CommandProcessor:
 
         # If no exact match found, fallback to generic processing
         else:
+            return self._process_generic(text)
+
+    def _process_generic(self, text: str) -> tuple[str, list[str]]:
+        """Run generic action, text, and format command replacement."""
+        actions: list[str] = []
+        if True:
             processed_text = text.strip()
 
             # Handle action commands
@@ -282,7 +419,28 @@ class CommandProcessor:
             ):
                 cmd_pattern = r"\b" + re.escape(cmd) + r"\b"
                 if re.search(cmd_pattern, processed_text, re.IGNORECASE):
-                    if replacement in _ATTACH_LEFT_REPLACEMENTS:
+                    if (
+                        "\n" in replacement
+                        and not replacement.strip()
+                        and (cmd in _BASE_TEXT_COMMANDS or cmd in self._custom_commands)
+                    ):
+                        # Clean spaces/commas before and Whisper/Qwen-inserted punctuation
+                        # immediately after English/custom pure line-break commands while
+                        # preserving preceding periods/newlines and localized alias spacing.
+                        line_break_pattern = (
+                            r"[^\S\n]*,?[^\S\n]*" + cmd_pattern + r"[^\S\n]*[.,;:!?]?[^\S\n]*"
+                        )
+
+                        def _replace_line_break(_m: re.Match[str], rep: str = replacement) -> str:
+                            return rep
+
+                        processed_text = re.sub(
+                            line_break_pattern,
+                            _replace_line_break,
+                            processed_text,
+                            flags=re.IGNORECASE,
+                        )
+                    elif replacement in _ATTACH_LEFT_REPLACEMENTS:
                         # Punctuation: drop horizontal space before the spoken phrase
                         processed_text = re.sub(
                             _ATTACH_LEFT_WS + cmd_pattern + _ATTACH_LEFT_WS,
@@ -291,9 +449,13 @@ class CommandProcessor:
                             flags=re.IGNORECASE,
                         )
                     else:
+
+                        def _replace_cmd(_m: re.Match[str], rep: str = replacement) -> str:
+                            return rep
+
                         processed_text = re.sub(
                             cmd_pattern,
-                            replacement,
+                            _replace_cmd,
                             processed_text,
                             flags=re.IGNORECASE,
                         )

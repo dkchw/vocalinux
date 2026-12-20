@@ -85,10 +85,13 @@ DEFAULT_CONFIG = {
         "show_advanced": False,
         "parakeet_model_size": "v3-european",  # Parakeet TDT 0.6B v3 (25 European languages)
         "faster_whisper_model_size": "tiny",  # Default model for faster-whisper engine
+        "vad_backend": "silero",  # "silero" (lazy neural VAD, default) or "adaptive" (zero ML preload)
         "vad_sensitivity": 3,  # Voice Activity Detection sensitivity (1-5)
-        "silence_timeout": 2.0,  # Seconds of silence before stopping
+        "silence_timeout": 0.8,  # Seconds of silence before processing (0.2–5.0)
         "stop_sound_guard_ms": 200,  # Small tail trim to avoid the stop sound without clipping speech
-        "voice_commands_enabled": None,  # None = auto (enabled for VOSK, disabled for Whisper)
+        "voice_commands_enabled": None,  # None = auto (enabled for VOSK and OpenRouter)
+        "custom_voice_commands": {},  # User-added or overridden spoken phrase -> replacement text
+        "disabled_voice_commands": [],  # Built-in command phrases toggled off by the user
         "remote_api_url": "",  # Remote speech recognition server URL (e.g. http://192.168.1.100:8080)
         "remote_api_key": "",  # Remote server API key (optional)
         "remote_api_endpoint": "/inference",  # Remote server API endpoint format
@@ -604,9 +607,9 @@ class ConfigManager:
         enabled = sr_config.get("voice_commands_enabled")
 
         if enabled is None:
-            # Auto mode: enabled for VOSK, disabled for Whisper engines
+            # Auto mode: enabled for VOSK and OpenRouter, disabled for Whisper engines
             engine = sr_config.get("engine", "openrouter")
-            return engine == "vosk"
+            return engine in ("vosk", "openrouter")
 
         return enabled
 

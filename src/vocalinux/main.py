@@ -478,10 +478,13 @@ def main():
         model_size = config_manager.get_model_size_for_engine(engine)
         logger.info(f"Using model={model_size} (saved for engine {engine})")
 
+    vad_backend = saved_settings.get("vad_backend", "silero")
     vad_sensitivity = saved_settings.get("vad_sensitivity", 3)
-    silence_timeout = saved_settings.get("silence_timeout", 2.0)
+    silence_timeout = saved_settings.get("silence_timeout", 0.8)
     stop_sound_guard_ms = saved_settings.get("stop_sound_guard_ms", 200)
     voice_commands_enabled = saved_settings.get("voice_commands_enabled")  # None = auto
+    custom_voice_commands = saved_settings.get("custom_voice_commands", {})
+    disabled_voice_commands = saved_settings.get("disabled_voice_commands", [])
     audio_device_index = audio_settings.get("device_index", None)
     audio_device_name = audio_settings.get("device_name", None)
 
@@ -503,10 +506,13 @@ def main():
             engine=engine,
             model_size=model_size,
             language=language,
+            vad_backend=vad_backend,
             vad_sensitivity=vad_sensitivity,
             silence_timeout=silence_timeout,
             stop_sound_guard_ms=stop_sound_guard_ms,
             voice_commands_enabled=voice_commands_enabled,
+            custom_voice_commands=custom_voice_commands,
+            disabled_voice_commands=disabled_voice_commands,
             audio_device_index=audio_device_index,
             audio_device_name=audio_device_name,
             whispercpp_no_timestamps=advanced_settings.get("whispercpp_no_timestamps", True),
@@ -574,9 +580,9 @@ def main():
             Args:
                 text: Raw transcription segment from the speech engine.
             """
-            # Preserve trailing newlines ("new line" / "new paragraph"); only
-            # strip spaces/tabs that whisper sometimes wraps around tokens.
-            text_to_inject = text.lstrip().rstrip(" \t")
+            # Preserve leading/trailing newlines from line-break commands ("new line",
+            # "down line", "blank line"); only strip spaces/tabs around tokens.
+            text_to_inject = text.lstrip(" \t").rstrip(" \t")
             if not text_to_inject:
                 return
 

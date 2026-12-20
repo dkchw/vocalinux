@@ -3690,19 +3690,42 @@ class SettingsDialog(Gtk.Dialog):
         threading.Thread(target=test_connection, daemon=True).start()
 
     def _build_recognition_section(self):
-        """Build the Listening and Output groups on the Dictation page."""
+        """Build the Listening, Output, and unified Voice Commands groups on Dictation."""
         group = PreferencesGroup(title="Listening")
+
+        # Voice detection backend selector (lazy Silero default vs zero-preload adaptive floor)
+        self.vad_backend_combo = Gtk.ComboBoxText()
+        _style_combo(self.vad_backend_combo)
+        _prevent_scroll_on_hover(self.vad_backend_combo)
+        self.vad_backend_combo.append("silero", "Silero Neural VAD (default, lazy)")
+        self.vad_backend_combo.append("adaptive", "Adaptive Noise Floor (zero preload)")
+        silero_active = is_silero_available()
+        self.vad_backend_combo.set_tooltip_text(
+            "Silero Neural VAD loads lazily on first recording and rejects fan/typing noise best.\n"
+            "Adaptive Noise Floor never loads ONNX Runtime and tracks ambient room noise."
+        )
+        vad_backend_subtitle = (
+            "Choose lazy Silero neural VAD or zero-preload adaptive amplitude VAD"
+            if silero_active
+            else "onnxruntime not installed — adaptive amplitude VAD will be used"
+        )
+        self.vad_backend_row = PreferenceRow(
+            title="Voice Detection",
+            subtitle=vad_backend_subtitle,
+            widget=self.vad_backend_combo,
+            keywords=("vad", "silero", "adaptive", "backend", "noise", "preload"),
+        )
+        group.add_row(self.vad_backend_row)
 
         # VAD Sensitivity
         self.vad_spin = Gtk.SpinButton.new_with_range(1, 5, 1)
         _style_spin(self.vad_spin)
         self.vad_spin.set_tooltip_text("Higher = more sensitive to quiet speech")
         _prevent_scroll_on_hover(self.vad_spin)
-        silero_active = is_silero_available()
         vad_subtitle = (
             "Sensitivity to quiet speech (1-5) — Silero neural VAD"
             if silero_active
-            else "Sensitivity to quiet speech (1-5) — amplitude backend"
+            else "Sensitivity to quiet speech (1-5) — adaptive amplitude backend"
         )
         self.vad_row = PreferenceRow(
             title="Microphone Sensitivity",
@@ -3712,17 +3735,19 @@ class SettingsDialog(Gtk.Dialog):
         )
         group.add_row(self.vad_row)
 
-        # Silence Timeout
-        self.silence_spin = Gtk.SpinButton.new_with_range(0.5, 5.0, 0.1)
+        # Silence Timeout (supports snappy short pauses down to 0.2s)
+        self.silence_spin = Gtk.SpinButton.new_with_range(0.2, 5.0, 0.1)
         self.silence_spin.set_digits(1)
         _style_spin(self.silence_spin)
-        self.silence_spin.set_tooltip_text("Wait time after silence before processing speech")
+        self.silence_spin.set_tooltip_text(
+            "Wait time after silence before sending/processing speech (0.2–5.0 seconds)"
+        )
         _prevent_scroll_on_hover(self.silence_spin)
         silence_row = PreferenceRow(
             title="Stop After Silence",
-            subtitle="Seconds of silence before processing what you said",
+            subtitle="Seconds of silence before sending (0.2–5.0s; default 0.8s)",
             widget=self.silence_spin,
-            keywords=("timeout", "pause"),
+            keywords=("timeout", "pause", "turn", "silence"),
         )
         group.add_row(silence_row)
 
@@ -3733,16 +3758,14 @@ class SettingsDialog(Gtk.Dialog):
 
         self.voice_commands_switch = Gtk.Switch()
         self.voice_commands_switch.set_tooltip_text(
-            "Enable voice commands like 'new line', 'period', 'undo', etc.\n"
-            "Punctuation phrases also match the recognition language "
-            "(e.g. Italian 'virgola', French 'virgule').\n"
-            "Useful for VOSK engine. Whisper engines handle punctuation automatically."
+            "Enable spoken text commands like 'new line', 'down line', 'blank line', "
+            "'period', 'undo', plus any custom commands in the list below."
         )
         voice_commands_row = PreferenceRow(
             title="Voice Commands",
-            subtitle="Say 'new line', 'period', 'undo' (localized punctuation too)",
+            subtitle="Say 'new line', 'down line', 'blank line', or custom commands below",
             widget=self.voice_commands_switch,
-            keywords=("punctuation", "editing"),
+            keywords=("punctuation", "editing", "newline", "blank line", "down line"),
         )
         output_group.add_row(voice_commands_row)
 
@@ -3841,9 +3864,218 @@ class SettingsDialog(Gtk.Dialog):
             self.recognition_settings_tab.pack_start(vad_info_box, False, False, 0)
 
         # Connect signals
+        self.vad_backend_combo.connect("changed", self._on_vad_backend_changed)
         self.vad_spin.connect("value-changed", self._on_vad_changed)
         self.silence_spin.connect("value-changed", self._on_silence_changed)
         self.voice_commands_switch.connect("state-set", self._on_voice_commands_toggled)
+
+        # Unified Voice Commands editor (defaults + custom overrides/additions)
+        self._build_voice_commands_editor_section()
+
+    def _build_voice_commands_editor_section(self) -> None:
+        """Build the unified editable list of default and custom voice commands."""
+        group = PreferencesGroup(
+            title="Voice Commands List",
+            description=(
+                "Edit default commands, disable ones you don't want, or add your own. "
+                "Use \\n for a newline and \\n\\n for a blank line."
+            ),
+            keywords=("voice", "commands", "custom", "new line", "down line", "blank line"),
+        )
+
+        # Add / Edit form
+        form_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        form_box.set_margin_top(8)
+        form_box.set_margin_bottom(4)
+        form_box.set_margin_start(16)
+        form_box.set_margin_end(16)
+
+        self.voice_cmd_phrase_entry = Gtk.Entry()
+        self.voice_cmd_phrase_entry.set_placeholder_text("Spoken phrase (e.g. down line)")
+        self.voice_cmd_phrase_entry.set_hexpand(True)
+        form_box.pack_start(self.voice_cmd_phrase_entry, True, True, 0)
+
+        self.voice_cmd_value_entry = Gtk.Entry()
+        self.voice_cmd_value_entry.set_placeholder_text(r"Output (e.g. \n, \n\n, or text)")
+        self.voice_cmd_value_entry.set_hexpand(True)
+        form_box.pack_start(self.voice_cmd_value_entry, True, True, 0)
+
+        self.voice_cmd_save_btn = Gtk.Button(label="Add / Save")
+        self.voice_cmd_save_btn.get_style_context().add_class("suggested-action")
+        self.voice_cmd_save_btn.connect("clicked", self._on_voice_cmd_save_clicked)
+        form_box.pack_start(self.voice_cmd_save_btn, False, False, 0)
+        group.pack_start(form_box, False, False, 0)
+
+        # Filter + Reset bar
+        filter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        filter_box.set_margin_top(4)
+        filter_box.set_margin_bottom(6)
+        filter_box.set_margin_start(16)
+        filter_box.set_margin_end(16)
+
+        self.voice_cmd_search_entry = Gtk.SearchEntry()
+        self.voice_cmd_search_entry.set_placeholder_text("Filter commands…")
+        self.voice_cmd_search_entry.connect(
+            "search-changed", lambda *_a: self._refresh_voice_commands_list()
+        )
+        filter_box.pack_start(self.voice_cmd_search_entry, True, True, 0)
+
+        reset_cmds_btn = Gtk.Button(label="Reset Defaults")
+        reset_cmds_btn.set_tooltip_text(
+            "Remove custom commands and re-enable all built-in defaults"
+        )
+        reset_cmds_btn.connect("clicked", self._on_voice_cmd_reset_clicked)
+        filter_box.pack_start(reset_cmds_btn, False, False, 0)
+        group.pack_start(filter_box, False, False, 0)
+
+        # Scrollable unified list
+        cmd_scroll = Gtk.ScrolledWindow()
+        cmd_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        cmd_scroll.set_shadow_type(Gtk.ShadowType.IN)
+        cmd_scroll.set_min_content_height(180)
+        cmd_scroll.set_max_content_height(280)
+        cmd_scroll.set_propagate_natural_height(True)
+        cmd_scroll.set_margin_start(16)
+        cmd_scroll.set_margin_end(16)
+        cmd_scroll.set_margin_bottom(10)
+
+        self.voice_cmd_listbox = Gtk.ListBox()
+        self.voice_cmd_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        cmd_scroll.add(self.voice_cmd_listbox)
+        group.pack_start(cmd_scroll, False, False, 0)
+
+        self.recognition_settings_tab.pack_start(group, False, False, 0)
+
+    def _get_voice_command_overrides(self) -> tuple[dict[str, str], list[str]]:
+        sr_cfg = self.config_manager.get_settings().get("speech_recognition", {})
+        custom = dict(sr_cfg.get("custom_voice_commands") or {})
+        disabled = list(sr_cfg.get("disabled_voice_commands") or [])
+        return custom, disabled
+
+    def _persist_voice_command_overrides(self, custom: dict[str, str], disabled: list[str]) -> None:
+        self.config_manager.set("speech_recognition", "custom_voice_commands", custom)
+        self.config_manager.set("speech_recognition", "disabled_voice_commands", disabled)
+        self.config_manager.save_config()
+        try:
+            self.speech_engine.reconfigure(
+                custom_voice_commands=custom,
+                disabled_voice_commands=disabled,
+                force_download=False,
+            )
+        except Exception as exc:
+            logger.warning("Failed to apply updated voice commands live: %s", exc)
+        self._refresh_voice_commands_list()
+
+    def _refresh_voice_commands_list(self) -> None:
+        if not hasattr(self, "voice_cmd_listbox"):
+            return
+        from ..speech_recognition.command_processor import (
+            build_command_catalog,
+            encode_command_replacement,
+        )
+
+        for child in self.voice_cmd_listbox.get_children():
+            self.voice_cmd_listbox.remove(child)
+
+        custom, disabled = self._get_voice_command_overrides()
+        query = (
+            self.voice_cmd_search_entry.get_text().strip().lower()
+            if hasattr(self, "voice_cmd_search_entry")
+            else ""
+        )
+        entries = build_command_catalog(self.language, custom, disabled)
+        for entry in entries:
+            phrase = str(entry["phrase"])
+            replacement = str(entry["replacement"])
+            source = str(entry["source"])
+            enabled = bool(entry["enabled"])
+            encoded = encode_command_replacement(replacement)
+
+            if query and query not in phrase.lower() and query not in encoded.lower():
+                continue
+
+            row = Gtk.ListBoxRow()
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hbox.set_margin_top(4)
+            hbox.set_margin_bottom(4)
+            hbox.set_margin_start(8)
+            hbox.set_margin_end(8)
+
+            badge = source if enabled else "disabled"
+            if replacement == "\n":
+                display_out = r"\n (newline)"
+            elif replacement == "\n\n":
+                display_out = r"\n\n (blank line)"
+            else:
+                display_out = encoded
+
+            label = Gtk.Label(xalign=0)
+            label.set_ellipsize(Pango.EllipsizeMode.END)
+            label.set_markup(
+                f"<b>{GLib.markup_escape_text(phrase)}</b> → "
+                f"{GLib.markup_escape_text(display_out)}  "
+                f"<span size='small' alpha='65%'>[{badge}]</span>"
+            )
+            hbox.pack_start(label, True, True, 0)
+
+            edit_btn = Gtk.Button(label="Edit")
+            edit_btn.connect("clicked", self._on_voice_cmd_edit_clicked, phrase, encoded)
+            hbox.pack_start(edit_btn, False, False, 0)
+
+            if source == "custom":
+                del_btn = Gtk.Button(label="Delete")
+                del_btn.connect("clicked", self._on_voice_cmd_delete_clicked, phrase)
+                hbox.pack_start(del_btn, False, False, 0)
+            elif source == "edited":
+                rev_btn = Gtk.Button(label="Revert")
+                rev_btn.connect("clicked", self._on_voice_cmd_delete_clicked, phrase)
+                hbox.pack_start(rev_btn, False, False, 0)
+            else:
+                toggle_btn = Gtk.Button(label="Disable" if enabled else "Enable")
+                toggle_btn.connect("clicked", self._on_voice_cmd_toggle_default, phrase, enabled)
+                hbox.pack_start(toggle_btn, False, False, 0)
+
+            row.add(hbox)
+            self.voice_cmd_listbox.add(row)
+
+        self.voice_cmd_listbox.show_all()
+
+    def _on_voice_cmd_save_clicked(self, _btn: Gtk.Button) -> None:
+        from ..speech_recognition.command_processor import decode_command_replacement
+
+        phrase = " ".join(self.voice_cmd_phrase_entry.get_text().strip().lower().split())
+        raw_value = self.voice_cmd_value_entry.get_text()
+        if not phrase or not raw_value:
+            return
+        value = decode_command_replacement(raw_value)
+        custom, disabled = self._get_voice_command_overrides()
+        custom[phrase] = value
+        disabled = [p for p in disabled if p != phrase]
+        self.voice_cmd_phrase_entry.set_text("")
+        self.voice_cmd_value_entry.set_text("")
+        self._persist_voice_command_overrides(custom, disabled)
+
+    def _on_voice_cmd_edit_clicked(self, _btn: Gtk.Button, phrase: str, encoded: str) -> None:
+        self.voice_cmd_phrase_entry.set_text(phrase)
+        self.voice_cmd_value_entry.set_text(encoded)
+        self.voice_cmd_value_entry.grab_focus()
+
+    def _on_voice_cmd_delete_clicked(self, _btn: Gtk.Button, phrase: str) -> None:
+        custom, disabled = self._get_voice_command_overrides()
+        custom.pop(phrase, None)
+        self._persist_voice_command_overrides(custom, disabled)
+
+    def _on_voice_cmd_toggle_default(
+        self, _btn: Gtk.Button, phrase: str, currently_enabled: bool
+    ) -> None:
+        custom, disabled = self._get_voice_command_overrides()
+        disabled_set = {p for p in disabled if p != phrase}
+        if currently_enabled:
+            disabled_set.add(phrase)
+        self._persist_voice_command_overrides(custom, sorted(disabled_set))
+
+    def _on_voice_cmd_reset_clicked(self, _btn: Gtk.Button) -> None:
+        self._persist_voice_command_overrides({}, [])
 
     def _build_shortcuts_section(self):
         """Build the Keyboard Shortcuts section."""
@@ -5684,13 +5916,19 @@ class SettingsDialog(Gtk.Dialog):
         self._populate_model_options()
         self._sync_language_options_for_selected_model(self.language)
 
-        # Set spin button values
+        # Set VAD backend, spin button values, and unified voice command list
+        vad_backend = (
+            self.config_manager.get("speech_recognition", "vad_backend", "silero") or "silero"
+        )
+        if not self.vad_backend_combo.set_active_id(vad_backend):
+            self.vad_backend_combo.set_active_id("silero")
         self.vad_spin.set_value(self.current_vad)
         self.silence_spin.set_value(self.current_silence)
 
         # Set voice commands switch based on config
         voice_commands_enabled = self.config_manager.is_voice_commands_enabled()
         self.voice_commands_switch.set_active(voice_commands_enabled)
+        self._refresh_voice_commands_list()
 
         advanced_settings = self.config_manager.get_settings().get("advanced", {})
         power_user_mode = advanced_settings.get("power_user_mode", False)
@@ -5731,7 +5969,7 @@ class SettingsDialog(Gtk.Dialog):
         language = sr_settings.get("language", "auto")
         model_size = self.config_manager.get_model_size_for_engine(engine)
         vad_sensitivity = sr_settings.get("vad_sensitivity", 3)
-        silence_timeout = sr_settings.get("silence_timeout", 2.0)
+        silence_timeout = sr_settings.get("silence_timeout", 0.8)
 
         logger.info(
             f"Loaded current settings: engine={engine}, language={language}, model_size={model_size}, "
@@ -6510,7 +6748,7 @@ class SettingsDialog(Gtk.Dialog):
         if voice_commands_enabled is None:
             engine_text = self.engine_combo.get_active_text()
             engine = _engine_from_display(engine_text) if engine_text else "openrouter"
-            auto_enabled = engine == "vosk"
+            auto_enabled = engine in ("vosk", "openrouter")
             self.voice_commands_switch.set_active(auto_enabled)
 
     def _on_model_changed(self, widget):
@@ -6545,6 +6783,18 @@ class SettingsDialog(Gtk.Dialog):
         self._update_model_info()
         self._refresh_unused_downloads()
         self._auto_apply_settings()
+
+    def _on_vad_backend_changed(self, widget):
+        """Handle changes between lazy Silero VAD and adaptive noise-floor VAD."""
+        if self._initializing or self._applying_settings:
+            return
+        backend = self.vad_backend_combo.get_active_id() or "silero"
+        self.config_manager.set("speech_recognition", "vad_backend", backend)
+        self.config_manager.save_config()
+        try:
+            self.speech_engine.reconfigure(vad_backend=backend, force_download=False)
+        except Exception as exc:
+            logger.warning("Failed to apply VAD backend live: %s", exc)
 
     def _on_vad_changed(self, widget):
         """Handle changes in VAD sensitivity."""
@@ -7438,6 +7688,11 @@ class SettingsDialog(Gtk.Dialog):
         else:
             language = language_id if language_id else self._default_language_for_engine(engine)
 
+        vad_backend = (
+            self.vad_backend_combo.get_active_id()
+            if hasattr(self, "vad_backend_combo")
+            else "silero"
+        ) or "silero"
         vad = int(self.vad_spin.get_value())
         silence = self.silence_spin.get_value()
 
@@ -7446,6 +7701,7 @@ class SettingsDialog(Gtk.Dialog):
             "model_size": model_size,
             "model_variant": model_variant,
             "language": language,
+            "vad_backend": vad_backend,
             "vad_sensitivity": vad,
             "silence_timeout": silence,
             "whispercpp_no_timestamps": self.advanced_no_timestamps_switch.get_active(),

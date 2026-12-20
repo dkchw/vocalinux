@@ -114,19 +114,37 @@ class TestManagerSileroInitialization(unittest.TestCase):
             self.assertIsNone(mgr._ensure_silero_vad())
             load_mock.assert_not_called()
 
-    def test_skips_silero_vad_for_openrouter(self):
-        """Default OpenRouter cloud STT never loads local Silero VAD."""
+    def test_lazy_loads_silero_vad_for_openrouter_when_selected_and_skips_for_adaptive(self):
+        """OpenRouter does not preload on init; lazy-loads Silero by default or skips for adaptive."""
+        vad = MagicMock()
         with (
             patch.object(SpeechRecognitionManager, "_init_openrouter"),
-            patch("vocalinux.speech_recognition.recognition_manager.load_silero_vad") as load_mock,
+            patch(
+                "vocalinux.speech_recognition.recognition_manager.load_silero_vad",
+                return_value=vad,
+            ) as load_mock,
         ):
             mgr = SpeechRecognitionManager(
                 engine="openrouter",
                 model_size="",
                 language="auto",
+                vad_backend="silero",
                 defer_download=True,
             )
-            self.assertIsNone(mgr._ensure_silero_vad())
+            self.assertIsNone(mgr._silero_vad)
+            load_mock.assert_not_called()
+            self.assertIs(mgr._ensure_silero_vad(), vad)
+            load_mock.assert_called_once()
+
+            load_mock.reset_mock()
+            adaptive_mgr = SpeechRecognitionManager(
+                engine="openrouter",
+                model_size="",
+                language="auto",
+                vad_backend="adaptive",
+                defer_download=True,
+            )
+            self.assertIsNone(adaptive_mgr._ensure_silero_vad())
             load_mock.assert_not_called()
 
 

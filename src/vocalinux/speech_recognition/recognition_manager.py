@@ -1092,7 +1092,13 @@ class SpeechRecognitionManager:
         self.recognition_thread = None
         self.model = None
         self.recognizer = None  # Added for VOSK
-        self.command_processor = CommandProcessor(language=self.language)
+        self.custom_voice_commands = dict(kwargs.get("custom_voice_commands") or {})
+        self.disabled_voice_commands = list(kwargs.get("disabled_voice_commands") or [])
+        self.command_processor = CommandProcessor(
+            language=self.language,
+            custom_commands=self.custom_voice_commands,
+            disabled_commands=self.disabled_voice_commands,
+        )
 
         # Voice commands: None=auto (VOSK=yes, Whisper=no), True=always on, False=always off
         self._voice_commands_preference = kwargs.get("voice_commands_enabled")
@@ -1119,8 +1125,9 @@ class SpeechRecognitionManager:
         self._idle_unloaded = False
 
         # Speech detection parameters (load defaults, will be overridden by configure)
+        self.vad_backend = kwargs.get("vad_backend", "silero")
         self.vad_sensitivity = kwargs.get("vad_sensitivity", 3)
-        self.silence_timeout = kwargs.get("silence_timeout", 2.0)
+        self.silence_timeout = kwargs.get("silence_timeout", 0.8)
 
         # Silero VAD is lazy-loaded on first local recording so startup (and
         # default Soniox cloud streaming) never preloads numpy or onnxruntime.
@@ -1224,8 +1231,14 @@ class SpeechRecognitionManager:
             raise ValueError(f"Unsupported speech recognition engine: {engine}")
 
     def _ensure_silero_vad(self):
-        """Lazy-load Silero VAD only when a local recording session starts."""
-        if self.engine in ("openrouter", "soniox"):
+        """Lazy-load Silero VAD when a recording starts with backend='silero'.
+
+        Soniox streams directly over WebSocket and never needs local VAD.
+        Adaptive amplitude VAD never loads ONNX Runtime.
+        """
+        if self.engine == "soniox":
+            return None
+        if getattr(self, "vad_backend", "silero") == "adaptive":
             return None
         if self._silero_vad is not None:
             return self._silero_vad
@@ -1236,13 +1249,15 @@ class SpeechRecognitionManager:
         if self._silero_vad is not None:
             logger.info("Using Silero neural VAD")
         else:
-            logger.info("Using amplitude-based VAD (install vocalinux[vad] for neural VAD)")
+            logger.info(
+                "Using adaptive amplitude VAD (install vocalinux[vad] for Silero neural VAD)"
+            )
         return self._silero_vad
 
     def _resolve_voice_commands_enabled(self) -> bool:
         """Resolve effective voice commands state from preference and engine."""
         if self._voice_commands_preference is None:
-            return self.engine == "vosk"
+            return self.engine in ("vosk", "openrouter")
         return bool(self._voice_commands_preference)
 
     def _init_selected_engine(self) -> None:
@@ -1273,12 +1288,15 @@ class SpeechRecognitionManager:
         "engine",
         "model_size",
         "language",
+        "vad_backend",
         "vad_sensitivity",
         "silence_timeout",
         "audio_device_index",
         "audio_device_name",
         "_voice_commands_preference",
         "_voice_commands_enabled",
+        "custom_voice_commands",
+        "disabled_voice_commands",
         "stop_sound_guard_ms",
         "whispercpp_no_timestamps",
         "whispercpp_no_context",
@@ -3648,11 +3666,16 @@ class SpeechRecognitionManager:
             # ~128 ms instead of ~64 ms) with no impact on accuracy.
             silero_chunk_buf = np.array([], dtype=np.int16)
 
-            # Lazy-load Silero VAD only when actually recording with a non-Soniox engine
+            # Lazy-load Silero VAD only when vad_backend='silero' (default) on non-Soniox engines.
+            from .adaptive_vad import AdaptiveAmplitudeVAD
+
+            adaptive_vad = AdaptiveAmplitudeVAD()
             vad = self._ensure_silero_vad()
+            use_silero = vad is not None and getattr(self, "vad_backend", "silero") != "adaptive"
             # Reset Silero VAD state for this recording session
-            if vad is not None:
+            if use_silero:
                 vad.reset()
+            last_threshold = 0.0
 
             while self.should_record:
                 try:
@@ -3725,7 +3748,7 @@ class SpeechRecognitionManager:
 
                     # Determine if current chunk contains speech
                     is_speech = False
-                    if self._silero_vad is not None:
+                    if use_silero:
                         # Silero VAD: accumulate samples into 512-sample chunks
                         speech_prob = 0.0
                         chunk_processed = False
@@ -3733,7 +3756,7 @@ class SpeechRecognitionManager:
                         while len(silero_chunk_buf) >= SILERO_CHUNK_SIZE:
                             chunk_512 = silero_chunk_buf[:SILERO_CHUNK_SIZE]
                             silero_chunk_buf = silero_chunk_buf[SILERO_CHUNK_SIZE:]
-                            speech_prob = max(speech_prob, self._silero_vad.process(chunk_512))
+                            speech_prob = max(speech_prob, vad.process(chunk_512))
                             chunk_processed = True
 
                         # Map vad_sensitivity (1-5) to threshold:
@@ -3744,22 +3767,17 @@ class SpeechRecognitionManager:
                         except ValueError:
                             vad_sens = 3
                         silero_threshold = 0.8 - (vad_sens - 1) * 0.125
+                        last_threshold = silero_threshold
 
                         # Skip speech decision until at least one full chunk
                         # has been processed to avoid false silence detection
                         if chunk_processed:
                             is_speech = speech_prob >= silero_threshold
                     else:
-                        # Amplitude fallback when Silero is unavailable
-                        try:
-                            vad_sens = int(self.vad_sensitivity)
-                            threshold = 500 / max(1, min(5, vad_sens))
-                        except ValueError:
-                            logger.warning(
-                                f"Invalid VAD sensitivity value: {self.vad_sensitivity}. Using default 3."
-                            )
-                            threshold = 500 / 3
-                        is_speech = volume >= threshold
+                        # Adaptive noise-floor amplitude VAD (zero ML preload)
+                        is_speech, last_threshold = adaptive_vad.process_volume(
+                            float(volume), self.vad_sensitivity
+                        )
 
                     if not is_speech:  # Silence
                         silence_counter += CHUNK / RATE  # Convert chunks to seconds
@@ -3776,7 +3794,14 @@ class SpeechRecognitionManager:
                                         "deferring transcription until key release"
                                     )
                                 else:
-                                    logger.debug("Silence detected, queueing audio segment")
+                                    logger.debug(
+                                        "Silence detected, queueing audio segment "
+                                        "(vad=%s, wait=%.2fs, chunks=%d, threshold=%.2f)",
+                                        "silero" if use_silero else "adaptive",
+                                        silence_counter,
+                                        len(self.audio_buffer),
+                                        last_threshold,
+                                    )
                                     self._enqueue_audio_segment(self.audio_buffer)
                                     self.audio_buffer = []
                                     self._recording_segment_has_speech = False
@@ -3784,15 +3809,18 @@ class SpeechRecognitionManager:
                     else:  # Speech
                         self._recording_segment_has_speech = True
                         if not speech_detected_in_session:
-                            if self._silero_vad is not None:
+                            if use_silero:
                                 logger.debug(
                                     f"Speech detected (silero_prob={speech_prob:.2f}, "
                                     f"threshold={silero_threshold:.3f})"
                                 )
                             else:
                                 logger.debug(
-                                    f"Speech detected (level={normalized_level:.1f}%, "
-                                    f"threshold={500 / max(1, min(5, int(self.vad_sensitivity))):.0f})"
+                                    "Speech detected (adaptive level=%.1f%%, "
+                                    "floor=%.1f, threshold=%.1f)",
+                                    normalized_level,
+                                    adaptive_vad.noise_floor,
+                                    last_threshold,
                                 )
                             speech_detected_in_session = True
                         silence_counter = 0
@@ -4086,11 +4114,14 @@ class SpeechRecognitionManager:
         if language_changed:
             self.command_processor.set_language(self.language)
 
-        # Update VOSK specific params if provided
+        # Update VAD & turn-taking params if provided
+        if "vad_backend" in kwargs:
+            backend = str(kwargs.get("vad_backend") or "silero").lower()
+            self.vad_backend = backend if backend in ("silero", "adaptive") else "silero"
         if vad_sensitivity is not None:
             self.vad_sensitivity = max(1, min(5, int(vad_sensitivity)))
         if silence_timeout is not None:
-            self.silence_timeout = max(0.5, min(5.0, float(silence_timeout)))
+            self.silence_timeout = max(0.2, min(5.0, float(silence_timeout)))
 
         # Handle audio device index (-1 means use default/clear selection)
         if audio_device_index is not None:
@@ -4104,6 +4135,14 @@ class SpeechRecognitionManager:
 
         if "voice_commands_enabled" in kwargs:
             self._voice_commands_preference = kwargs.get("voice_commands_enabled")
+        if "custom_voice_commands" in kwargs or "disabled_voice_commands" in kwargs:
+            if "custom_voice_commands" in kwargs:
+                self.custom_voice_commands = dict(kwargs.get("custom_voice_commands") or {})
+            if "disabled_voice_commands" in kwargs:
+                self.disabled_voice_commands = list(kwargs.get("disabled_voice_commands") or [])
+            self.command_processor.set_custom_commands(
+                self.custom_voice_commands, self.disabled_voice_commands
+            )
 
         if "stop_sound_guard_ms" in kwargs:
             self.stop_sound_guard_ms = kwargs.get("stop_sound_guard_ms", self.stop_sound_guard_ms)

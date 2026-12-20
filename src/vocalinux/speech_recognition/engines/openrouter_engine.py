@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import time
 import wave
 from typing import Any, Optional
 
@@ -178,6 +179,10 @@ class OpenRouterEngine:
             data["prompt"] = self.prompt
 
         files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
+        audio_s = max(0, len(wav_bytes) - 44) / float(
+            OPENROUTER_SAMPLE_RATE * OPENROUTER_CHANNELS * OPENROUTER_SAMPLE_WIDTH
+        )
+        t0 = time.perf_counter()
         try:
             response = self._session.post(
                 self.endpoint_url,
@@ -187,21 +192,35 @@ class OpenRouterEngine:
                 timeout=self.timeout,
             )
         except Exception as exc:
-            logger.error("OpenRouter request failed: %s", exc)
+            logger.error("OpenRouter request failed after %.3fs: %s", time.perf_counter() - t0, exc)
             return ""
+        rtt_s = time.perf_counter() - t0
 
         if response.status_code != 200:
-            logger.error("%s", extract_openrouter_error(response))
+            logger.error("%s (rtt=%.3fs)", extract_openrouter_error(response), rtt_s)
             return ""
 
         try:
             payload = response.json()
         except ValueError as exc:
-            logger.error("OpenRouter returned invalid JSON: %s", exc)
+            logger.error("OpenRouter returned invalid JSON after %.3fs: %s", rtt_s, exc)
             return ""
 
         if not isinstance(payload, dict):
             return ""
+        raw_usage = payload.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        cost = usage.get("cost")
+        headers = getattr(response, "headers", None)
+        gen_id = headers.get("X-Generation-Id", "") if headers is not None else ""
+        logger.info(
+            "OpenRouter STT ok (model=%s, audio=%.2fs, rtt=%.3fs, cost=%s%s)",
+            self.model,
+            audio_s,
+            rtt_s,
+            f"${cost:.6f}" if isinstance(cost, (int, float)) else "n/a",
+            f", id={gen_id}" if gen_id else "",
+        )
         text = payload.get("text")
         return text if isinstance(text, str) else ""
 
