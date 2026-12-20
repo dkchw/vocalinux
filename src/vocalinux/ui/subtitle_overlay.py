@@ -372,11 +372,13 @@ class SubtitleStudioWindow(Gtk.Window):
         speech_engine: Any,
         *,
         on_open_settings: Optional[Callable[[str], None]] = None,
+        on_session_active_changed: Optional[Callable[[bool], None]] = None,
     ) -> None:
         super().__init__(title="Vocalinux — Live Subtitles & Screen Recording")
         self.config_manager = config_manager
         self.speech_engine = speech_engine
         self._on_open_settings = on_open_settings
+        self._on_session_active_changed = on_session_active_changed
         self.set_default_size(680, 620)
         self.set_border_width(14)
 
@@ -447,10 +449,20 @@ class SubtitleStudioWindow(Gtk.Window):
         row = 0
         grid.attach(Gtk.Label(label="Mode:", xalign=0), 0, row, 1, 1)
         self.mode_combo = Gtk.ComboBoxText()
+        self.mode_combo.append(
+            "subtitle_ephemeral", "Live Subtitles Only (no recording, no saving)"
+        )
+        self.mode_combo.append("subtitle_save", "Live Subtitles + Save Transcript")
         self.mode_combo.append("record_and_subtitle", "Screen Recording + Live Subtitles")
-        self.mode_combo.append("subtitle_only", "Live Subtitles Only")
         saved_record = bool(self.config_manager.get("subtitle", "record_screen", True))
-        self.mode_combo.set_active_id("record_and_subtitle" if saved_record else "subtitle_only")
+        saved_transcript = bool(self.config_manager.get("subtitle", "save_transcript", True))
+        if saved_record:
+            initial_mode = "record_and_subtitle"
+        elif saved_transcript:
+            initial_mode = "subtitle_save"
+        else:
+            initial_mode = "subtitle_ephemeral"
+        self.mode_combo.set_active_id(initial_mode)
         self.mode_combo.connect("changed", self._on_mode_changed)
         grid.attach(self.mode_combo, 1, row, 2, 1)
 
@@ -546,8 +558,8 @@ class SubtitleStudioWindow(Gtk.Window):
             action=Gtk.FileChooserAction.SELECT_FOLDER,
         )
         initial_dir = self.config_manager.get("subtitle", "output_dir", "") or DEFAULT_OUTPUT_DIR
-        os.makedirs(initial_dir, exist_ok=True)
-        self.output_chooser.set_current_folder(initial_dir)
+        if os.path.isdir(initial_dir):
+            self.output_chooser.set_current_folder(initial_dir)
         rec_grid.attach(self.output_chooser, 1, 3, 2, 1)
 
         root.pack_start(self.rec_frame, False, False, 0)
@@ -593,9 +605,9 @@ class SubtitleStudioWindow(Gtk.Window):
         copy_btn.connect("clicked", self._on_copy_transcript)
         trans_actions.pack_start(copy_btn, False, False, 0)
 
-        open_btn = Gtk.Button(label="Open Output Folder")
-        open_btn.connect("clicked", self._on_open_output_folder)
-        trans_actions.pack_start(open_btn, False, False, 0)
+        self.open_output_btn = Gtk.Button(label="Open Output Folder")
+        self.open_output_btn.connect("clicked", self._on_open_output_folder)
+        trans_actions.pack_start(self.open_output_btn, False, False, 0)
 
         clear_btn = Gtk.Button(label="Clear")
         clear_btn.connect("clicked", lambda *_a: self.transcript_buffer.set_text(""))
@@ -628,6 +640,7 @@ class SubtitleStudioWindow(Gtk.Window):
 
     def _present_studio(self) -> None:
         self.show_all()
+        self._update_mode_ui()
         self.deiconify()
         self.present()
 
@@ -696,13 +709,28 @@ class SubtitleStudioWindow(Gtk.Window):
         if self._session is not None:
             self._session.switch_audio_source(src)
 
+    def _selected_mode_flags(self) -> tuple[bool, bool]:
+        """Return ``(record_screen, save_transcript)`` for the selected Mode."""
+        mode = self.mode_combo.get_active_id() or "subtitle_ephemeral"
+        if mode == "record_and_subtitle":
+            return True, bool(self.save_transcript_check.get_active())
+        if mode == "subtitle_save":
+            return False, True
+        return False, False
+
     def _on_mode_changed(self, _combo: Gtk.ComboBoxText) -> None:
         self._update_mode_ui()
 
     def _update_mode_ui(self) -> None:
-        rec = self.mode_combo.get_active_id() == "record_and_subtitle"
+        rec, save_tx = self._selected_mode_flags()
+        needs_disk = rec or save_tx
+        self.rec_frame.set_visible(needs_disk)
+        self.backend_label.set_visible(rec)
         self.format_combo.set_sensitive(rec)
         self.embed_subs_check.set_sensitive(rec)
+        self.save_transcript_check.set_sensitive(rec)
+        self.output_chooser.set_sensitive(needs_disk)
+        self.open_output_btn.set_sensitive(needs_disk)
         running = self._session is not None and self._session.state in (
             "preparing",
             "running",
@@ -710,9 +738,15 @@ class SubtitleStudioWindow(Gtk.Window):
             "stopping",
         )
         if not running:
-            self.start_btn.set_label(
-                "Start Recording & Subtitles" if rec else "Start Live Subtitles"
-            )
+            if rec:
+                self.start_btn.set_label("Start Recording & Subtitles")
+                self.stop_btn.set_label("Stop & Save")
+            elif save_tx:
+                self.start_btn.set_label("Start Live Subtitles")
+                self.stop_btn.set_label("Stop & Save")
+            else:
+                self.start_btn.set_label("Start Live Subtitles")
+                self.stop_btn.set_label("Stop")
 
     def _on_appearance_changed(self, *_args: Any) -> None:
         font_size = int(self.font_spin.get_value())
@@ -735,18 +769,16 @@ class SubtitleStudioWindow(Gtk.Window):
             self._overlay.hide()
 
     def _save_preferences(self) -> None:
-        rec = self.mode_combo.get_active_id() == "record_and_subtitle"
+        rec, save_tx = self._selected_mode_flags()
         self.config_manager.set("subtitle", "record_screen", rec)
         self.config_manager.set(
             "subtitle", "container_format", self.format_combo.get_active_id() or "mkv"
         )
         self.config_manager.set("subtitle", "embed_subtitles", self.embed_subs_check.get_active())
-        self.config_manager.set(
-            "subtitle", "save_transcript", self.save_transcript_check.get_active()
-        )
-        self.config_manager.set(
-            "subtitle", "output_dir", self.output_chooser.get_filename() or DEFAULT_OUTPUT_DIR
-        )
+        self.config_manager.set("subtitle", "save_transcript", save_tx)
+        chosen_dir = self.output_chooser.get_filename()
+        if chosen_dir:
+            self.config_manager.set("subtitle", "output_dir", chosen_dir)
         self.config_manager.set(
             "subtitle",
             "use_soniox_when_configured",
@@ -754,21 +786,72 @@ class SubtitleStudioWindow(Gtk.Window):
         )
         self.config_manager.save_config()
 
+    def _notify_session_active(self, active: bool) -> None:
+        if self._on_session_active_changed is not None:
+            try:
+                self._on_session_active_changed(active)
+            except Exception:
+                logger.debug("on_session_active_changed callback raised", exc_info=True)
+
+    @property
+    def is_session_active(self) -> bool:
+        """Return True when a live subtitle or recording session is active."""
+        return self._session is not None and self._session.state in (
+            "preparing",
+            "running",
+            "paused",
+            "stopping",
+        )
+
+    def start_live_subtitles_only(self) -> None:
+        """Start floating live subtitles immediately with no screen recording or disk saving."""
+        self.mode_combo.set_active_id("subtitle_ephemeral")
+        self.overlay_toggle.set_active(True)
+        self._update_mode_ui()
+        self._start_session(record_screen=False, save_transcript=False, embed_subtitles=False)
+
+    def stop_active_session(self) -> None:
+        """Stop the currently running session, if any."""
+        self._on_stop_clicked()
+
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
+        self._save_preferences()
+        record_screen, save_transcript = self._selected_mode_flags()
+        self._start_session(
+            record_screen=record_screen,
+            save_transcript=save_transcript,
+            embed_subtitles=(record_screen and self.embed_subs_check.get_active()),
+        )
+
+    def _start_session(
+        self,
+        *,
+        record_screen: bool,
+        save_transcript: bool,
+        embed_subtitles: bool,
+    ) -> None:
         if self._session is not None and self._session.state != "idle":
             return
-        self._save_preferences()
         self._refresh_soniox_status()
 
-        record_screen = self.mode_combo.get_active_id() == "record_and_subtitle"
         use_soniox = self.engine_combo.get_active_id() == "soniox"
         if use_soniox and not resolve_soniox_api_key(
             getattr(self.speech_engine, "soniox_api_key", "")
         ):
+            msg = (
+                "Missing Soniox API key. Configure it in Settings → Speech Model "
+                "or set SONIOX_API_KEY."
+            )
             self.state_label.set_markup(
-                "<span foreground='#e5a50a'><b>Missing Soniox API key.</b></span> "
+                f"<span foreground='#e5a50a'><b>Missing Soniox API key.</b></span> "
                 "Configure it in Settings → Speech Model or set SONIOX_API_KEY."
             )
+            self._overlay.set_sources(self._sources, self.source_combo.get_active_id() or "default")
+            self._overlay.caption_label.set_markup(
+                f"<span foreground='#e5a50a'>{html.escape(msg)}</span>"
+            )
+            if not self.get_visible():
+                self._present_studio()
             return
 
         source_id = self.source_combo.get_active_id() or "default"
@@ -783,8 +866,8 @@ class SubtitleStudioWindow(Gtk.Window):
             output_dir=output_dir,
             container_format=self.format_combo.get_active_id() or "mkv",
             fps=int(self.config_manager.get("subtitle", "fps", 30)),
-            embed_subtitles=self.embed_subs_check.get_active(),
-            save_transcript=self.save_transcript_check.get_active(),
+            embed_subtitles=embed_subtitles,
+            save_transcript=save_transcript,
             use_soniox=use_soniox,
             language=self.lang_combo.get_active_id() or "auto",
             show_speaker_labels=self.speaker_check.get_active(),
@@ -799,6 +882,7 @@ class SubtitleStudioWindow(Gtk.Window):
             ),
         )
         self._session = session
+        self._notify_session_active(True)
         self.start_btn.set_sensitive(False)
         self.mode_combo.set_sensitive(False)
         self.engine_combo.set_sensitive(False)
@@ -808,6 +892,11 @@ class SubtitleStudioWindow(Gtk.Window):
         self.save_transcript_check.set_sensitive(False)
         self.output_chooser.set_sensitive(False)
 
+        self._overlay.stop_btn.set_tooltip_text(
+            "Stop and save recording"
+            if (record_screen or save_transcript)
+            else "Stop live subtitles (nothing saved)"
+        )
         if self.overlay_toggle.get_active():
             self._overlay.set_sources(self._sources, src.id)
             self._overlay.update_status("preparing", recording_screen=record_screen)
@@ -822,6 +911,7 @@ class SubtitleStudioWindow(Gtk.Window):
 
     def _on_start_failed(self, message: str) -> bool:
         self._session = None
+        self._notify_session_active(False)
         self._overlay.hide()
         self._set_idle_controls()
         self.state_label.set_markup(
@@ -866,6 +956,7 @@ class SubtitleStudioWindow(Gtk.Window):
 
     def _on_session_finished(self, result: SessionResult) -> bool:
         self._session = None
+        self._notify_session_active(False)
         self._last_result = result
         self._overlay.hide()
         self._set_idle_controls()
@@ -881,7 +972,7 @@ class SubtitleStudioWindow(Gtk.Window):
                 f"<b>Saved:</b> {html.escape(', '.join(saved_items))} ({result.cue_count} cues)"
             )
         else:
-            summary = f"Stopped ({result.cue_count} cues)"
+            summary = f"Stopped ({result.cue_count} cues — nothing saved)"
         if result.warnings:
             summary += f" — <span foreground='#e5a50a'>{html.escape(result.warnings[-1])}</span>"
         self.state_label.set_markup(summary)

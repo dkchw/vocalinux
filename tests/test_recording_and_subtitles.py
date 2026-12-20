@@ -353,3 +353,53 @@ def test_subtitle_session_live_source_switch_and_save(tmp_path):
     assert res.srt_path and os.path.exists(res.srt_path)
     assert res.vtt_path and os.path.exists(res.vtt_path)
     assert res.txt_path and os.path.exists(res.txt_path)
+
+
+def test_ephemeral_live_subtitles_creates_no_files_or_dir(tmp_path):
+    class FakeEngine:
+        engine = "whisper_cpp"
+
+        def _transcribe_with_whispercpp(self, audio_buffer):
+            return "Ephemeral caption"
+
+    class FakeCapture:
+        def __init__(self, source, **_kwargs):
+            self.current_source = source
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    missing_dir = tmp_path / "should_not_exist"
+    seen_overlays: list[str] = []
+    with patch("vocalinux.recording.subtitle_session.AudioSourceCapture", FakeCapture):
+        session = SubtitleRecordingSession(
+            FakeEngine(),
+            record_screen=False,
+            save_transcript=False,
+            embed_subtitles=False,
+            output_dir=str(missing_dir),
+            on_subtitle=lambda cues, af, ai, _sp: seen_overlays.append(af or ai),
+        )
+        ok, err = session.start()
+        assert ok is True and err == ""
+        session._handle_transcriber_update(
+            {
+                "final_text": "Live only",
+                "non_final_text": "preview",
+                "speaker": "1",
+                "utterance_ended": True,
+            }
+        )
+        res = session.stop()
+
+    assert not missing_dir.exists()
+    assert res.video_path is None
+    assert res.audio_path is None
+    assert res.srt_path is None
+    assert res.vtt_path is None
+    assert res.txt_path is None
+    assert res.cue_count == 1
+    assert seen_overlays

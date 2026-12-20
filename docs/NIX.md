@@ -178,11 +178,17 @@ Vocalinux supports low-latency streaming transcription through the Soniox WebSoc
 
 ## 6. Live Subtitles & Screen Recording Mode
 
-Open from the tray menu (**Live Subtitles & Recording…**) or launch directly:
-
-```bash
-vocalinux --subtitle-mode
-```
+- **Live subtitles only (no screen recording, no saving to disk)**:
+  - Click **Start Live Subtitles** in the tray menu, **or** launch directly with:
+    ```bash
+    vocalinux --live-subtitles
+    ```
+  - No video is recorded, no files or output directories are created, and you can still switch audio sources live from the floating overlay bar.
+- **Full Studio (choose between ephemeral subtitles, transcript saving, or screen recording)**:
+  - Open from the tray menu (**Live Subtitles & Recording…**) or launch directly:
+    ```bash
+    vocalinux --subtitle-mode
+    ```
 
 Features:
 - **Floating always-on-top translucent subtitle overlay** (draggable, displays confirmed + live provisional text and optional speaker labels).

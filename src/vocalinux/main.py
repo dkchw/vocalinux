@@ -100,6 +100,11 @@ def parse_arguments():
         help="Speech recognition engine to use (whisper_cpp default, soniox for real-time cloud STT)",
     )
     parser.add_argument(
+        "--live-subtitles",
+        action="store_true",
+        help="Start floating live subtitles immediately without screen recording or saving",
+    )
+    parser.add_argument(
         "--subtitle-mode",
         action="store_true",
         help="Open the Live Subtitles & Screen Recording Studio on startup",
@@ -612,7 +617,12 @@ def main():
             text_injector=text_system,
         )
 
-        if getattr(args, "subtitle_mode", False) is True:
+        if getattr(args, "live_subtitles", False) is True:
+            GLib.idle_add(
+                lambda: indicator.open_subtitle_studio(show_window=False, start_ephemeral=True)
+                or False
+            )
+        elif getattr(args, "subtitle_mode", False) is True:
             GLib.idle_add(indicator.open_subtitle_studio)
 
         # Start the GTK main loop
