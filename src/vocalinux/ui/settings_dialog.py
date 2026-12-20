@@ -146,8 +146,9 @@ def _resolve_audio_device_selection(
     return None
 
 
-# Define available models for each engine (Soniox first as default zero-preload engine)
+# Define available models for each engine (OpenRouter first as default zero-preload engine)
 ENGINE_MODELS = {
+    "openrouter": [],  # OpenRouter cloud STT does not need local models
     "soniox": [],  # Soniox real-time cloud STT does not need local models
     "whisper_cpp": [
         *WHISPERCPP_MODEL_SIZES,
@@ -188,6 +189,7 @@ def _clamp_unused_downloads_height(natural_height: int) -> int:
 
 # Engine display name mapping
 ENGINE_DISPLAY_NAMES = {
+    "openrouter": "OpenRouter",
     "soniox": "Soniox (Real-time)",
     "whisper_cpp": "whisper.cpp",
     "whisper": "Whisper",
@@ -736,6 +738,7 @@ def get_available_engines():
     Returns a dictionary of engine_name -> availability (bool).
     """
     engines = {
+        "openrouter": _is_module_available("requests"),
         "soniox": True,  # Pure stdlib TLS WebSocket; always available
         "whisper_cpp": _is_module_available("pywhispercpp"),
         "whisper": _is_module_available("whisper"),
@@ -2044,6 +2047,7 @@ class SettingsDialog(Gtk.Dialog):
         self._engine_for_language_memory = None
         self._applying_settings = False  # Flag to prevent recursive settings application
         self._advanced_prompt_dirty = False
+        self._openrouter_debounce_id: Optional[int] = None
         self._soniox_debounce_id: Optional[int] = None
         self._remote_debounce_id: Optional[int] = None
         self._gpu_devices_loaded = False
@@ -2155,6 +2159,7 @@ class SettingsDialog(Gtk.Dialog):
         self._build_recognition_section()
         self._build_simple_model_section()
         self._build_engine_section()
+        self._build_openrouter_section()
         self._build_soniox_section()
         self._build_remote_server_section()
         self._build_subtitles_section()
@@ -3152,9 +3157,9 @@ class SettingsDialog(Gtk.Dialog):
         _prevent_scroll_on_hover(self.engine_combo)
         engine_row = PreferenceRow(
             title="Engine",
-            subtitle="Soniox (Real-time) streams with zero local preload",
+            subtitle="OpenRouter (default) or Soniox use zero local preload",
             widget=self.engine_combo,
-            keywords=("engine", "backend", "soniox", "cloud", "local", "whisper"),
+            keywords=("engine", "backend", "openrouter", "soniox", "cloud", "local", "whisper"),
         )
         group.add_row(engine_row)
 
@@ -3434,11 +3439,119 @@ class SettingsDialog(Gtk.Dialog):
         return False
 
     def _flush_debounced_engine_entries(self) -> None:
-        """Persist any pending debounced Soniox or Remote API text edits."""
+        """Persist any pending debounced OpenRouter, Soniox, or Remote API text edits."""
+        if self._openrouter_debounce_id is not None:
+            self._save_openrouter_settings_now()
         if self._soniox_debounce_id is not None:
             self._save_soniox_settings_now()
         if self._remote_debounce_id is not None:
             self._save_remote_api_settings_now()
+
+    def _save_openrouter_settings_now(self) -> None:
+        if self._openrouter_debounce_id is not None:
+            try:
+                GLib.source_remove(self._openrouter_debounce_id)
+            except Exception:
+                pass
+            self._openrouter_debounce_id = None
+
+        api_key = self.openrouter_api_key_entry.get_text().strip()
+        model = self.openrouter_model_entry.get_text().strip() or "openai/whisper-large-v3-turbo"
+        prompt = self.openrouter_prompt_entry.get_text().strip()
+
+        self.config_manager.set("speech_recognition", "openrouter_api_key", api_key)
+        self.config_manager.set("speech_recognition", "openrouter_model", model)
+        self.config_manager.set("speech_recognition", "openrouter_prompt", prompt)
+        self.config_manager.save_config()
+        self._refresh_openrouter_key_status()
+
+        if self._get_selected_engine() == "openrouter":
+            self._auto_apply_settings()
+
+    def _on_openrouter_settings_changed(self, *args):
+        """Debounce OpenRouter text edits and apply preset dropdown picks immediately."""
+        if self._initializing or self._applying_settings:
+            return
+        widget = args[0] if args else None
+        if isinstance(widget, Gtk.ComboBoxText):
+            self._save_openrouter_settings_now()
+            return
+        if self._openrouter_debounce_id is not None:
+            try:
+                GLib.source_remove(self._openrouter_debounce_id)
+            except Exception:
+                pass
+        self._openrouter_debounce_id = GLib.timeout_add(350, self._on_openrouter_debounce_fire)
+
+    def _on_openrouter_debounce_fire(self) -> bool:
+        self._openrouter_debounce_id = None
+        if not self._initializing and not self._applying_settings:
+            self._save_openrouter_settings_now()
+        return False
+
+    def _refresh_openrouter_key_status(self) -> None:
+        """Update inline OpenRouter status showing configured key or env fallback."""
+        if not hasattr(self, "openrouter_status_label"):
+            return
+        from ..speech_recognition.engines.openrouter_engine import resolve_openrouter_api_key
+
+        entry_key = self.openrouter_api_key_entry.get_text().strip()
+        env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        model = self.openrouter_model_entry.get_text().strip() or "openai/whisper-large-v3-turbo"
+        escaped_model = GLib.markup_escape_text(model)
+        if entry_key:
+            self.openrouter_status_label.set_markup(
+                f"<span foreground='#26a269'>✓ API key configured ({escaped_model})</span>"
+            )
+        elif env_key:
+            self.openrouter_status_label.set_markup(
+                f"<span foreground='#26a269'>✓ Using OPENROUTER_API_KEY from environment ({escaped_model})</span>"
+            )
+        elif not resolve_openrouter_api_key(""):
+            self.openrouter_status_label.set_markup(
+                "<span foreground='#e5a50a'>⚠ No API key set — paste it above or export OPENROUTER_API_KEY</span>"
+            )
+
+    def _on_test_openrouter_connection(self, _widget):
+        """Test OpenRouter API key against /api/v1/auth/key."""
+        from ..speech_recognition.engines.openrouter_engine import (
+            OpenRouterEngine,
+            resolve_openrouter_api_key,
+        )
+
+        if self._openrouter_debounce_id is not None:
+            self._save_openrouter_settings_now()
+
+        api_key = self.openrouter_api_key_entry.get_text().strip()
+        if not resolve_openrouter_api_key(api_key):
+            self.openrouter_status_label.set_markup(
+                "<span foreground='#c01c28'>✗ Enter an OpenRouter API key or set OPENROUTER_API_KEY</span>"
+            )
+            return
+
+        model = self.openrouter_model_entry.get_text().strip() or "openai/whisper-large-v3-turbo"
+        self.openrouter_test_btn.set_sensitive(False)
+        self.openrouter_test_btn.set_label("Testing...")
+        self.openrouter_status_label.set_markup("<i>Connecting to OpenRouter…</i>")
+
+        def _worker():
+            engine = OpenRouterEngine(api_key=api_key, model=model, language=self.language)
+            ok, message = engine.test_connection(timeout=8.0)
+
+            def _update_ui():
+                self.openrouter_test_btn.set_sensitive(True)
+                self.openrouter_test_btn.set_label("Test Connection")
+                escaped = GLib.markup_escape_text(message)
+                color = "#26a269" if ok else "#c01c28"
+                symbol = "✓" if ok else "✗"
+                self.openrouter_status_label.set_markup(
+                    f"<span foreground='{color}'>{symbol} {escaped}</span>"
+                )
+                return False
+
+            GLib.idle_add(_update_ui)
+
+        threading.Thread(target=_worker, name="openrouter-test", daemon=True).start()
 
     def _refresh_soniox_key_status(self) -> None:
         """Update inline Soniox status showing configured key or env fallback."""
@@ -4551,7 +4664,7 @@ class SettingsDialog(Gtk.Dialog):
             title="Vocalinux",
             description=(
                 "Available now on Linux (X11 and Wayland). After a model is downloaded, "
-                "speech is processed on this PC, or stream in real time via Soniox."
+                "speech is processed on this PC, or transcribe via OpenRouter or Soniox."
             ),
             keywords=("about", "version", "app"),
             header_icon=about_icon,
@@ -4704,7 +4817,7 @@ class SettingsDialog(Gtk.Dialog):
         self.performance_cloud_banner.pack_start(icon, False, False, 0)
         label = Gtk.Label(
             label=(
-                "Cloud engines (Soniox / Remote API) don't preload local models or use "
+                "Cloud engines (OpenRouter / Soniox / Remote API) don't preload local models or use "
                 "GPU/RAM when idle. The settings below only apply to local offline engines."
             ),
             xalign=0,
@@ -5110,6 +5223,116 @@ class SettingsDialog(Gtk.Dialog):
         self.remote_server_group.hide()
         self.remote_status_label.hide()
 
+    def _build_openrouter_section(self):
+        """Build the OpenRouter cloud speech-to-text configuration section."""
+        self.openrouter_group = PreferencesGroup(
+            title="OpenRouter",
+            description=(
+                "Fast, low-cost cloud voice typing via OpenRouter "
+                "(https://openrouter.ai/api/v1/audio/transcriptions). "
+                "Default: openai/whisper-large-v3-turbo (switchable to qwen/qwen3-asr-1.7b)."
+            ),
+            keywords=("openrouter", "whisper", "qwen", "cloud", "api", "key", "turbo", "cheap"),
+        )
+
+        # API key (with OPENROUTER_API_KEY env fallback and visibility toggle)
+        self.openrouter_api_key_entry = Gtk.Entry()
+        self.openrouter_api_key_entry.set_placeholder_text("Uses OPENROUTER_API_KEY env if blank")
+        self.openrouter_api_key_entry.set_tooltip_text(
+            "OpenRouter API key sent via Authorization: Bearer header. "
+            "Leave empty to fall back to the OPENROUTER_API_KEY environment variable."
+        )
+        self.openrouter_group.add_row(
+            PreferenceRow(
+                title="API Key",
+                subtitle="Or set OPENROUTER_API_KEY in your environment",
+                widget=self._entry_with_visibility_toggle(self.openrouter_api_key_entry),
+                keywords=("openrouter", "api", "key", "token"),
+            )
+        )
+
+        # Model ID (editable preset dropdown with recommended + lower-cost presets)
+        self.openrouter_model_combo = Gtk.ComboBoxText.new_with_entry()
+        self.openrouter_model_combo.append(
+            "openai/whisper-large-v3-turbo", "openai/whisper-large-v3-turbo"
+        )
+        self.openrouter_model_combo.append("qwen/qwen3-asr-1.7b", "qwen/qwen3-asr-1.7b")
+        _style_combo(self.openrouter_model_combo)
+        _prevent_scroll_on_hover(self.openrouter_model_combo)
+        self.openrouter_model_entry = self.openrouter_model_combo.get_child()
+        self.openrouter_model_entry.set_placeholder_text("openai/whisper-large-v3-turbo")
+        self.openrouter_model_entry.set_tooltip_text(
+            "OpenRouter audio transcription model ID.\n"
+            "• openai/whisper-large-v3-turbo (default)\n"
+            "• qwen/qwen3-asr-1.7b (lower-cost alternative)"
+        )
+        self.openrouter_group.add_row(
+            PreferenceRow(
+                title="Model",
+                subtitle="Default: openai/whisper-large-v3-turbo • Lower cost: qwen/qwen3-asr-1.7b",
+                widget=self.openrouter_model_combo,
+                keywords=("openrouter", "model", "whisper-large-v3-turbo", "qwen3-asr-1.7b"),
+            )
+        )
+
+        # Optional prompt / vocabulary hints
+        self.openrouter_prompt_entry = Gtk.Entry()
+        self.openrouter_prompt_entry.set_placeholder_text("Vocalinux, NixOS, Kubernetes")
+        self.openrouter_prompt_entry.set_tooltip_text(
+            "Optional text prompt to guide spelling, proper nouns, or technical terms."
+        )
+        self.openrouter_prompt_entry.set_size_request(_CONTROL_WIDTH, -1)
+        self.openrouter_group.add_row(
+            PreferenceRow(
+                title="Vocabulary / prompt",
+                subtitle="Optional spelling hints or context",
+                widget=self.openrouter_prompt_entry,
+                keywords=("openrouter", "prompt", "vocabulary", "terms", "context"),
+            )
+        )
+
+        # Connection test
+        self.openrouter_test_btn = Gtk.Button(label="Test Connection")
+        self.openrouter_test_btn.set_tooltip_text("Verify OpenRouter API key")
+        self.openrouter_test_btn.connect("clicked", self._on_test_openrouter_connection)
+        self.openrouter_group.add_row(
+            PreferenceRow(
+                title="Connection Test",
+                subtitle="Verify API key access against OpenRouter",
+                widget=self.openrouter_test_btn,
+            )
+        )
+
+        self.content_box.pack_start(self.openrouter_group, False, False, 0)
+
+        self.openrouter_status_label = Gtk.Label(label="", use_markup=True, xalign=0)
+        self.openrouter_status_label.set_margin_start(16)
+        self.openrouter_status_label.set_margin_top(4)
+        self.openrouter_status_label.get_style_context().add_class("status-info")
+        self.content_box.pack_start(self.openrouter_status_label, False, False, 0)
+
+        # Load saved values
+        self.openrouter_api_key_entry.set_text(
+            self.config_manager.get("speech_recognition", "openrouter_api_key", "") or ""
+        )
+        self.openrouter_model_entry.set_text(
+            self.config_manager.get(
+                "speech_recognition", "openrouter_model", "openai/whisper-large-v3-turbo"
+            )
+            or "openai/whisper-large-v3-turbo"
+        )
+        self.openrouter_prompt_entry.set_text(
+            self.config_manager.get("speech_recognition", "openrouter_prompt", "") or ""
+        )
+        self._refresh_openrouter_key_status()
+
+        self.openrouter_api_key_entry.connect("changed", self._on_openrouter_settings_changed)
+        self.openrouter_model_entry.connect("changed", self._on_openrouter_settings_changed)
+        self.openrouter_prompt_entry.connect("changed", self._on_openrouter_settings_changed)
+
+        self.openrouter_group.hide()
+        self.openrouter_status_label.hide()
+
     def _build_soniox_section(self):
         """Build the Soniox real-time streaming configuration section."""
         self.soniox_group = PreferencesGroup(
@@ -5504,7 +5727,7 @@ class SettingsDialog(Gtk.Dialog):
         settings = self.config_manager.get_settings()
 
         sr_settings = settings.get("speech_recognition", {})
-        engine = sr_settings.get("engine", "soniox")
+        engine = sr_settings.get("engine", "openrouter")
         language = sr_settings.get("language", "auto")
         model_size = self.config_manager.get_model_size_for_engine(engine)
         vad_sensitivity = sr_settings.get("vad_sensitivity", 3)
@@ -5526,7 +5749,7 @@ class SettingsDialog(Gtk.Dialog):
     def _get_selected_engine(self) -> str:
         """Return the currently selected engine ID."""
         engine_text = self.engine_combo.get_active_text()
-        return _engine_from_display(engine_text) if engine_text else "soniox"
+        return _engine_from_display(engine_text) if engine_text else "openrouter"
 
     def _get_selected_whispercpp_model(self) -> str:
         """Return the selected whisper.cpp model variant."""
@@ -6267,6 +6490,11 @@ class SettingsDialog(Gtk.Dialog):
             # Applying now would only fail validation; _on_remote_api_settings_changed
             # applies once the server URL is filled in.
             return
+        if engine == "openrouter":
+            from ..speech_recognition.engines.openrouter_engine import resolve_openrouter_api_key
+
+            if not resolve_openrouter_api_key(self.openrouter_api_key_entry.get_text().strip()):
+                return
         if engine == "soniox":
             from ..speech_recognition.engines.soniox_engine import resolve_soniox_api_key
 
@@ -6281,7 +6509,7 @@ class SettingsDialog(Gtk.Dialog):
 
         if voice_commands_enabled is None:
             engine_text = self.engine_combo.get_active_text()
-            engine = _engine_from_display(engine_text) if engine_text else "soniox"
+            engine = _engine_from_display(engine_text) if engine_text else "openrouter"
             auto_enabled = engine == "vosk"
             self.voice_commands_switch.set_active(auto_enabled)
 
@@ -6367,6 +6595,7 @@ class SettingsDialog(Gtk.Dialog):
                 "parakeet",
                 "faster_whisper",
                 "remote_api",
+                "openrouter",
                 "soniox",
             ]:
                 # An English-only model must not hide other languages: picking
@@ -6690,7 +6919,7 @@ class SettingsDialog(Gtk.Dialog):
     def _update_simple_visibility(self) -> None:
         """Show the simple questions only for local offline engines."""
         engine = self._get_selected_engine() if hasattr(self, "engine_combo") else "whisper_cpp"
-        if engine in ("soniox", "remote_api"):
+        if engine in ("openrouter", "soniox", "remote_api"):
             self.simple_group.hide()
             return
         self.simple_group.show_all()
@@ -6708,13 +6937,23 @@ class SettingsDialog(Gtk.Dialog):
     def _update_engine_specific_ui(self):
         """Show/hide UI elements driven by the active engine."""
         engine_text = self.engine_combo.get_active_text()
-        engine = _engine_from_display(engine_text) if engine_text else "soniox"
+        engine = _engine_from_display(engine_text) if engine_text else "openrouter"
         is_remote = engine == "remote_api"
+        is_openrouter = engine == "openrouter"
         is_soniox = engine == "soniox"
-        is_cloud = is_remote or is_soniox
+        is_cloud = is_remote or is_openrouter or is_soniox
 
         if hasattr(self, "engine_summary_label"):
-            if is_soniox:
+            if is_openrouter:
+                or_model = (
+                    self.openrouter_model_entry.get_text().strip()
+                    if hasattr(self, "openrouter_model_entry")
+                    else "openai/whisper-large-v3-turbo"
+                ) or "openai/whisper-large-v3-turbo"
+                self.engine_summary_label.set_text(
+                    f"OpenRouter cloud STT ({or_model}) — zero local models preloaded."
+                )
+            elif is_soniox:
                 self.engine_summary_label.set_text(
                     "Real-time cloud streaming — zero local models preloaded or downloaded."
                 )
@@ -6759,6 +6998,15 @@ class SettingsDialog(Gtk.Dialog):
         else:
             self.remote_server_group.hide()
             self.remote_status_label.hide()
+
+        if hasattr(self, "openrouter_group"):
+            if is_openrouter:
+                self.openrouter_group.show_all()
+                self.openrouter_status_label.show()
+                self._refresh_openrouter_key_status()
+            else:
+                self.openrouter_group.hide()
+                self.openrouter_status_label.hide()
 
         if hasattr(self, "soniox_group"):
             if is_soniox:
@@ -6950,7 +7198,7 @@ class SettingsDialog(Gtk.Dialog):
         worker_holds_guard = False
         try:
             settings = self.get_selected_settings()
-            engine = settings.get("engine", "soniox")
+            engine = settings.get("engine", "openrouter")
             model_name = settings.get("model_size", "small")
 
             # Check if model needs to be downloaded
@@ -7161,7 +7409,7 @@ class SettingsDialog(Gtk.Dialog):
         model_id = self.model_combo.get_active_id()
         language_id = self.language_combo.get_active_id()
 
-        engine = _engine_from_display(engine_text) if engine_text else "soniox"
+        engine = _engine_from_display(engine_text) if engine_text else "openrouter"
         model_variant = ""
         if engine == "whisper_cpp":
             selected = self._get_selected_whispercpp_model()
@@ -7229,6 +7477,13 @@ class SettingsDialog(Gtk.Dialog):
             settings["remote_api_model"] = (
                 self.remote_api_model_entry.get_text().strip() or "whisper-1"
             )
+
+        if engine == "openrouter":
+            settings["openrouter_api_key"] = self.openrouter_api_key_entry.get_text().strip()
+            settings["openrouter_model"] = (
+                self.openrouter_model_entry.get_text().strip() or "openai/whisper-large-v3-turbo"
+            )
+            settings["openrouter_prompt"] = self.openrouter_prompt_entry.get_text().strip()
 
         if engine == "soniox":
             settings["soniox_api_key"] = self.soniox_api_key_entry.get_text().strip()

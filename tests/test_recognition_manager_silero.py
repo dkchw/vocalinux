@@ -100,13 +100,28 @@ class TestManagerSileroInitialization(unittest.TestCase):
             logger_mock.info.assert_any_call("Using Silero neural VAD")
 
     def test_skips_silero_vad_for_soniox(self):
-        """Default Soniox cloud streaming never loads local Silero VAD."""
+        """Soniox cloud streaming never loads local Silero VAD."""
         with (
             patch.object(SpeechRecognitionManager, "_init_soniox"),
             patch("vocalinux.speech_recognition.recognition_manager.load_silero_vad") as load_mock,
         ):
             mgr = SpeechRecognitionManager(
                 engine="soniox",
+                model_size="",
+                language="auto",
+                defer_download=True,
+            )
+            self.assertIsNone(mgr._ensure_silero_vad())
+            load_mock.assert_not_called()
+
+    def test_skips_silero_vad_for_openrouter(self):
+        """Default OpenRouter cloud STT never loads local Silero VAD."""
+        with (
+            patch.object(SpeechRecognitionManager, "_init_openrouter"),
+            patch("vocalinux.speech_recognition.recognition_manager.load_silero_vad") as load_mock,
+        ):
+            mgr = SpeechRecognitionManager(
+                engine="openrouter",
                 model_size="",
                 language="auto",
                 defer_download=True,

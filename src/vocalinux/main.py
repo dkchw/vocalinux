@@ -89,15 +89,16 @@ def parse_arguments():
         "--engine",
         type=str,
         choices=[
+            "openrouter",
+            "soniox",
             "vosk",
             "whisper",
             "whisper_cpp",
             "parakeet",
             "faster_whisper",
             "remote_api",
-            "soniox",
         ],
-        help="Speech recognition engine to use (soniox default, whisper_cpp/whisper/vosk/parakeet/faster_whisper/remote_api optional)",
+        help="Speech recognition engine to use (openrouter default, soniox for real-time streaming, local engines optional)",
     )
     parser.add_argument(
         "--live-subtitles",
@@ -522,6 +523,11 @@ def main():
             remote_api_key=saved_settings.get("remote_api_key", ""),
             remote_api_endpoint=saved_settings.get("remote_api_endpoint", "/inference"),
             remote_api_model=saved_settings.get("remote_api_model", "whisper-1"),
+            openrouter_api_key=saved_settings.get("openrouter_api_key", ""),
+            openrouter_model=saved_settings.get(
+                "openrouter_model", "openai/whisper-large-v3-turbo"
+            ),
+            openrouter_prompt=saved_settings.get("openrouter_prompt", ""),
             soniox_api_key=saved_settings.get("soniox_api_key", ""),
             soniox_model=saved_settings.get("soniox_model", "stt-rt-v6"),
             soniox_language_hints=saved_settings.get("soniox_language_hints", ""),

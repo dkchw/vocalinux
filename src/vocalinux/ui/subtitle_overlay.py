@@ -1135,14 +1135,19 @@ class SubtitleStudioWindow(Gtk.Window):
         row += 1
         grid.attach(Gtk.Label(label="Engine:", xalign=0), 0, row, 1, 1)
         self.engine_combo = Gtk.ComboBoxText()
-        active_engine = getattr(self.speech_engine, "engine", "soniox")
+        active_engine = getattr(self.speech_engine, "engine", "openrouter")
         self.engine_combo.append("active", f"Active engine ({active_engine})")
         self.engine_combo.append("soniox", "Soniox Real-time (streaming)")
         saved_use_soniox = bool(
             self.config_manager.get("subtitle", "use_soniox_when_configured", True)
         )
+        has_soniox_key = bool(
+            resolve_soniox_api_key(getattr(self.speech_engine, "soniox_api_key", ""))
+        )
         self.engine_combo.set_active_id(
-            "soniox" if (saved_use_soniox or active_engine == "soniox") else "active"
+            "soniox"
+            if (active_engine == "soniox" or (saved_use_soniox and has_soniox_key))
+            else "active"
         )
         self.engine_combo.connect("changed", lambda *_a: self._refresh_soniox_status())
         grid.attach(self.engine_combo, 1, row, 1, 1)

@@ -1054,6 +1054,8 @@ class LiveTranscriber:
                 for data in audio_buffer:
                     engine.recognizer.AcceptWaveform(data)
                 return str(json.loads(engine.recognizer.FinalResult()).get("text", ""))
+        if name == "openrouter":
+            return str(engine._transcribe_with_openrouter(audio_buffer) or "")
         if name == "remote_api":
             with engine._model_lock:
                 session = engine._http_session

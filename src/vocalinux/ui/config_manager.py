@@ -68,7 +68,7 @@ def normalize_sound_effect_tone(tone: Any) -> str:
 # Default configuration
 DEFAULT_CONFIG = {
     "speech_recognition": {  # Changed section name
-        "engine": "soniox",  # soniox (real-time cloud STT, zero preload) is default; whisper_cpp/whisper/vosk/parakeet/faster_whisper/remote_api are optional
+        "engine": "openrouter",  # openrouter (zero preload, default openai/whisper-large-v3-turbo) is default; soniox/whisper_cpp/whisper/vosk/parakeet/faster_whisper/remote_api are optional
         "language": "auto",  # Auto-detect language (Whisper/whisper.cpp only)
         "model_size": "tiny",  # Current model size (for backward compatibility)
         "vosk_model_size": "small",  # Default model for VOSK engine
@@ -93,6 +93,9 @@ DEFAULT_CONFIG = {
         "remote_api_key": "",  # Remote server API key (optional)
         "remote_api_endpoint": "/inference",  # Remote server API endpoint format
         "remote_api_model": "whisper-1",  # Model name sent to compatible remote APIs
+        "openrouter_api_key": "",  # OpenRouter API key (falls back to OPENROUTER_API_KEY env var)
+        "openrouter_model": "openai/whisper-large-v3-turbo",  # Default OpenRouter STT model (or qwen/qwen3-asr-1.7b)
+        "openrouter_prompt": "",  # Optional spelling/context prompt for OpenRouter transcription
         "soniox_api_key": "",  # Soniox API key (falls back to SONIOX_API_KEY env var)
         "soniox_model": "stt-rt-v6",  # Soniox real-time STT model ID
         "soniox_language_hints": "",  # Optional comma-separated ISO hints (e.g. "de,en")
@@ -602,7 +605,7 @@ class ConfigManager:
 
         if enabled is None:
             # Auto mode: enabled for VOSK, disabled for Whisper engines
-            engine = sr_config.get("engine", "soniox")
+            engine = sr_config.get("engine", "openrouter")
             return engine == "vosk"
 
         return enabled

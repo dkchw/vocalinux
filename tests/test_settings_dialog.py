@@ -532,6 +532,10 @@ class TestSettingsDialogInstantApply(unittest.TestCase):
         # and not exiled to the separate Advanced page).
         self.assertIn("self.content_box.pack_start(self.remote_server_group", source_code)
         self.assertIn("self.content_box.pack_start(self.remote_status_label", source_code)
+        self.assertIn("self.content_box.pack_start(self.openrouter_group", source_code)
+        self.assertIn("self.content_box.pack_start(self.openrouter_status_label", source_code)
+        self.assertIn("openai/whisper-large-v3-turbo", source_code)
+        self.assertIn("qwen/qwen3-asr-1.7b", source_code)
         self.assertIn("self.content_box.pack_start(self.soniox_group", source_code)
         self.assertIn("self.content_box.pack_start(self.soniox_status_label", source_code)
         self.assertIn("self.remote_api_model_entry", source_code)

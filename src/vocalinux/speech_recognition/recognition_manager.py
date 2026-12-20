@@ -1150,6 +1150,12 @@ class SpeechRecognitionManager:
         self.remote_api_model = kwargs.get("remote_api_model", "whisper-1")
         self._http_session = None
 
+        # OpenRouter STT settings
+        self.openrouter_api_key = kwargs.get("openrouter_api_key", "")
+        self.openrouter_model = kwargs.get("openrouter_model", "openai/whisper-large-v3-turbo")
+        self.openrouter_prompt = kwargs.get("openrouter_prompt", "")
+        self._openrouter_engine = None
+
         # Soniox real-time streaming settings
         self.soniox_api_key = kwargs.get("soniox_api_key", "")
         self.soniox_model = kwargs.get("soniox_model", "stt-rt-v6")
@@ -1210,6 +1216,8 @@ class SpeechRecognitionManager:
             self._init_faster_whisper()
         elif engine == "remote_api":
             self._init_remote_api()
+        elif engine == "openrouter":
+            self._init_openrouter()
         elif engine == "soniox":
             self._init_soniox()
         else:
@@ -1217,7 +1225,7 @@ class SpeechRecognitionManager:
 
     def _ensure_silero_vad(self):
         """Lazy-load Silero VAD only when a local recording session starts."""
-        if self.engine == "soniox":
+        if self.engine in ("openrouter", "soniox"):
             return None
         if self._silero_vad is not None:
             return self._silero_vad
@@ -1251,6 +1259,8 @@ class SpeechRecognitionManager:
             self._init_faster_whisper()
         elif self.engine == "remote_api":
             self._init_remote_api()
+        elif self.engine == "openrouter":
+            self._init_openrouter()
         elif self.engine == "soniox":
             self._init_soniox()
         else:
@@ -1284,6 +1294,9 @@ class SpeechRecognitionManager:
         "remote_api_key",
         "remote_api_endpoint",
         "remote_api_model",
+        "openrouter_api_key",
+        "openrouter_model",
+        "openrouter_prompt",
         "soniox_api_key",
         "soniox_model",
         "soniox_language_hints",
@@ -2428,6 +2441,48 @@ class SpeechRecognitionManager:
         self._model_initialized = True
         logger.info("Remote API engine setup complete.")
 
+    def _init_openrouter(self):
+        """Initialize the OpenRouter cloud speech-to-text engine."""
+        from .engines.openrouter_engine import OpenRouterEngine
+
+        old_engine = getattr(self, "_openrouter_engine", None)
+        if old_engine is not None:
+            old_engine.cleanup()
+
+        engine = OpenRouterEngine(
+            api_key=self.openrouter_api_key,
+            model=self.openrouter_model,
+            language=self.language,
+            prompt=self.openrouter_prompt,
+        )
+        if not engine.effective_api_key:
+            logger.warning(
+                "OpenRouter API key not set. Configure it in Settings → Speech Model "
+                "or set OPENROUTER_API_KEY."
+            )
+            self._openrouter_engine = engine
+            self._model_initialized = False
+            return
+
+        engine.init()
+        self._openrouter_engine = engine
+        self._model_initialized = True
+        logger.info("OpenRouter STT engine setup complete (model=%s).", engine.model)
+
+    def _transcribe_with_openrouter(self, audio_buffer: list[bytes]) -> str:
+        """Transcribe a buffered audio segment using OpenRouter."""
+        with self._model_lock:
+            engine = getattr(self, "_openrouter_engine", None)
+        if engine is None:
+            logger.error("OpenRouter engine not initialized")
+            return ""
+        try:
+            text = engine.transcribe(audio_buffer)
+            return _filter_non_speech(text) if text else ""
+        except Exception as exc:
+            logger.error("OpenRouter transcription failed: %s", exc, exc_info=True)
+            return ""
+
     def _init_soniox(self):
         """Initialize the Soniox real-time streaming engine."""
         from .engines.soniox_engine import SonioxEngine
@@ -3259,8 +3314,8 @@ class SpeechRecognitionManager:
     @property
     def model_ready(self) -> bool:
         """Check if the model is initialized and ready for recognition."""
-        # Remote API and Soniox do not need local model weights.
-        if self.engine in ("remote_api", "soniox"):
+        # Remote API, OpenRouter, and Soniox do not need local model weights.
+        if self.engine in ("remote_api", "openrouter", "soniox"):
             return self._model_initialized
         return self._model_initialized and self.model is not None
 
@@ -3854,6 +3909,9 @@ class SpeechRecognitionManager:
                 return
             text = self._transcribe_with_remote_api(audio_buffer, session)
 
+        elif self.engine == "openrouter":
+            text = self._transcribe_with_openrouter(audio_buffer)
+
         elif self.engine == "soniox":
             text = self._transcribe_with_soniox(audio_buffer)
 
@@ -4070,6 +4128,25 @@ class SpeechRecognitionManager:
             self.remote_api_model = kwargs.get("remote_api_model", "whisper-1")
 
         # Handle Soniox real-time settings
+        openrouter_changed = False
+        if "openrouter_api_key" in kwargs:
+            new_key = kwargs.get("openrouter_api_key", "")
+            if new_key != self.openrouter_api_key:
+                self.openrouter_api_key = new_key
+                openrouter_changed = True
+        if "openrouter_model" in kwargs:
+            new_model = kwargs.get("openrouter_model", "openai/whisper-large-v3-turbo")
+            if new_model != self.openrouter_model:
+                self.openrouter_model = new_model
+                openrouter_changed = True
+        if "openrouter_prompt" in kwargs:
+            new_prompt = kwargs.get("openrouter_prompt", "")
+            if new_prompt != self.openrouter_prompt:
+                self.openrouter_prompt = new_prompt
+                openrouter_changed = True
+        if openrouter_changed and self.engine == "openrouter":
+            restart_needed = True
+
         soniox_changed = False
         if "soniox_api_key" in kwargs:
             new_key = kwargs.get("soniox_api_key", "")
@@ -4134,6 +4211,11 @@ class SpeechRecognitionManager:
                     if self._http_session is not None:
                         self._http_session.close()
                     self._http_session = None
+                if old_engine == "openrouter" and self.engine != "openrouter":
+                    old_or = getattr(self, "_openrouter_engine", None)
+                    if old_or is not None:
+                        old_or.cleanup()
+                    self._openrouter_engine = None
                 if self._soniox_session is not None:
                     self._soniox_session.close()
                     self._soniox_session = None
@@ -4308,6 +4390,10 @@ class SpeechRecognitionManager:
                 except Exception:
                     logger.debug("Error closing HTTP session during unload", exc_info=True)
                 self._http_session = None
+            openrouter_engine = getattr(self, "_openrouter_engine", None)
+            if openrouter_engine is not None:
+                openrouter_engine.cleanup()
+                self._openrouter_engine = None
             soniox_session = getattr(self, "_soniox_session", None)
             if soniox_session is not None:
                 try:
@@ -4410,6 +4496,8 @@ class SpeechRecognitionManager:
                     self._init_faster_whisper()
                 elif self.engine == "remote_api":
                     self._init_remote_api()
+                elif self.engine == "openrouter":
+                    self._init_openrouter()
                 elif self.engine == "soniox":
                     self._init_soniox()
                 else:

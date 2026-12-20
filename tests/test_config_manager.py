@@ -183,8 +183,12 @@ class TestConfigManager(unittest.TestCase):
 
         importlib.reload(cm)
         self.assertEqual(
-            cm.DEFAULT_CONFIG["speech_recognition"]["engine"], "soniox"
-        )  # Default is soniox for zero-preload real-time cloud streaming
+            cm.DEFAULT_CONFIG["speech_recognition"]["engine"], "openrouter"
+        )  # Default is openrouter (zero preload, openai/whisper-large-v3-turbo)
+        self.assertEqual(
+            cm.DEFAULT_CONFIG["speech_recognition"]["openrouter_model"],
+            "openai/whisper-large-v3-turbo",
+        )
 
         # Also test the get method works - it should return a valid engine value
         config_manager = ConfigManager()
@@ -192,6 +196,7 @@ class TestConfigManager(unittest.TestCase):
         self.assertIn(
             value,
             [
+                "openrouter",
                 "soniox",
                 "vosk",
                 "whisper",
