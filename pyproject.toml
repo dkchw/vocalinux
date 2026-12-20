@@ -131,6 +131,7 @@ packages = [
     "vocalinux.speech_recognition",
     "vocalinux.speech_recognition.data",
     "vocalinux.speech_recognition.engines",
+    "vocalinux.recording",
     "vocalinux.text_injection",
     "vocalinux.ui",
     "vocalinux.ui.keyboard_backends",

@@ -1,0 +1,996 @@
+"""Floating real-time subtitle overlay and Live Subtitle / Screen Recording Studio UI.
+
+Provides:
+- :class:`SubtitleOverlay` — always-on-top, translucent, draggable subtitle bar
+  with inline live audio-source switching, pause/resume, and stop controls.
+- :class:`SubtitleStudioWindow` — compact launcher and control panel for
+  configuring screen recording, transcription engine (including Soniox real-time),
+  audio sources (microphone, system audio monitor, or mixed), subtitle styling,
+  and live timestamped transcript review/export.
+"""
+
+from __future__ import annotations
+
+import html
+import logging
+import os
+import subprocess
+import threading
+from typing import Any, Callable, Optional
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+from ..recording.audio_sources import AudioSource, default_audio_source, list_audio_sources
+from ..recording.subtitle_session import (
+    DEFAULT_OUTPUT_DIR,
+    SessionResult,
+    SubtitleCue,
+    SubtitleRecordingSession,
+    detect_screen_recorder_backend,
+    format_timestamp_txt,
+)
+from ..speech_recognition.engines.soniox_engine import resolve_soniox_api_key
+from ..utils.host_process import host_env
+from ..utils.vosk_model_info import SUPPORTED_LANGUAGES
+
+logger = logging.getLogger(__name__)
+
+
+def _format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds as ``MM:SS`` or ``HH:MM:SS``."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def build_subtitle_markup(
+    cues: list[SubtitleCue],
+    active_final: str,
+    active_interim: str,
+    active_speaker: Optional[str],
+    *,
+    show_speaker_labels: bool = True,
+    max_chars: int = 220,
+) -> str:
+    """Build safe Pango markup for the floating subtitle overlay."""
+    parts: list[str] = []
+
+    def _fmt_speaker(speaker: Optional[str]) -> str:
+        if not show_speaker_labels or not speaker:
+            return ""
+        tag = speaker if speaker.lower().startswith("speaker") else f"S{speaker}"
+        return f"<span foreground='#7cc4ff' weight='bold'>[{html.escape(tag)}]</span> "
+
+    current_line = ""
+    if active_final:
+        current_line += html.escape(active_final)
+    if active_interim:
+        sep = " " if active_final else ""
+        current_line += (
+            f"{sep}<span foreground='#cbd5e1' style='italic'>{html.escape(active_interim)}</span>"
+        )
+
+    if current_line:
+        parts.append(f"{_fmt_speaker(active_speaker)}{current_line}")
+    elif cues:
+        last = cues[-1]
+        parts.append(f"{_fmt_speaker(last.speaker)}{html.escape(last.text.strip())}")
+
+    # Show the previous finalized cue gently above when the active line is short.
+    if (
+        cues
+        and current_line
+        and len((active_final + " " + active_interim).strip()) < max_chars // 2
+    ):
+        prev = cues[-1]
+        prev_text = prev.text.strip()
+        if len(prev_text) > max_chars // 2:
+            prev_text = "…" + prev_text[-(max_chars // 2) :].lstrip()
+        prev_line = (
+            f"<span foreground='#d1d5db' size='smaller'>"
+            f"{_fmt_speaker(prev.speaker)}{html.escape(prev_text)}</span>"
+        )
+        parts.insert(0, prev_line)
+
+    if not parts:
+        return "<span foreground='#9ca3af' style='italic'>Waiting for speech…</span>"
+    return "\n".join(parts)
+
+
+class SubtitleOverlay(Gtk.Window):
+    """Draggable, translucent, always-on-top live subtitle overlay bar."""
+
+    def __init__(
+        self,
+        *,
+        font_size: int = 20,
+        opacity: float = 0.82,
+        show_speaker_labels: bool = True,
+        on_source_selected: Optional[Callable[[str], None]] = None,
+        on_pause_toggle: Optional[Callable[[], None]] = None,
+        on_stop: Optional[Callable[[], None]] = None,
+        on_open_studio: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_title("Vocalinux Live Subtitles")
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_app_paintable(True)
+        self.set_default_size(760, 108)
+        self.stick()
+
+        self._font_size = max(12, min(42, int(font_size)))
+        self._bg_opacity = max(0.3, min(1.0, float(opacity)))
+        self._show_speaker_labels = bool(show_speaker_labels)
+        self._on_source_selected = on_source_selected
+        self._on_pause_toggle = on_pause_toggle
+        self._on_stop = on_stop
+        self._on_open_studio = on_open_studio
+        self._syncing_source = False
+        self._drag_active = False
+        self._drag_start_x = 0
+        self._drag_start_y = 0
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual() if screen is not None else None
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+
+        self.connect("draw", self._on_draw_background)
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.connect("button-press-event", self._on_button_press)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_margin_top(8)
+        outer.set_margin_bottom(10)
+        outer.set_margin_start(14)
+        outer.set_margin_end(14)
+        self.add(outer)
+
+        # Compact live control strip
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status_label = Gtk.Label()
+        self.status_label.set_markup("<span foreground='#26a269' weight='bold'>● LIVE</span>")
+        bar.pack_start(self.status_label, False, False, 0)
+
+        self.elapsed_label = Gtk.Label(label="00:00")
+        self.elapsed_label.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.85, 0.88, 0.92, 0.9))
+        bar.pack_start(self.elapsed_label, False, False, 0)
+
+        self.level_bar = Gtk.LevelBar()
+        self.level_bar.set_min_value(0.0)
+        self.level_bar.set_max_value(100.0)
+        self.level_bar.set_size_request(68, 8)
+        self.level_bar.set_valign(Gtk.Align.CENTER)
+        bar.pack_start(self.level_bar, False, False, 0)
+
+        self.source_combo = Gtk.ComboBoxText()
+        self.source_combo.set_tooltip_text("Switch audio source live")
+        self.source_combo.set_size_request(220, -1)
+        for cell in self.source_combo.get_cells():
+            cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+            cell.set_property("width-chars", 20)
+            cell.set_property("max-width-chars", 24)
+        self.source_combo.connect("changed", self._on_source_combo_changed)
+        bar.pack_start(self.source_combo, True, True, 0)
+
+        self.pause_btn = Gtk.Button(label="Pause")
+        self.pause_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.pause_btn.connect(
+            "clicked", lambda *_a: self._on_pause_toggle and self._on_pause_toggle()
+        )
+        bar.pack_start(self.pause_btn, False, False, 0)
+
+        self.stop_btn = Gtk.Button(label="Stop")
+        self.stop_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.stop_btn.connect("clicked", lambda *_a: self._on_stop and self._on_stop())
+        bar.pack_start(self.stop_btn, False, False, 0)
+
+        self.studio_btn = Gtk.Button(label="Studio")
+        self.studio_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.studio_btn.set_tooltip_text("Show Subtitle & Screen Recording Studio")
+        self.studio_btn.connect(
+            "clicked", lambda *_a: self._on_open_studio and self._on_open_studio()
+        )
+        bar.pack_start(self.studio_btn, False, False, 0)
+
+        outer.pack_start(bar, False, False, 0)
+
+        # Live caption label
+        self.caption_label = Gtk.Label(xalign=0.5, yalign=0.5, wrap=True)
+        self.caption_label.set_justify(Gtk.Justification.CENTER)
+        self.caption_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.caption_label.set_max_width_chars(80)
+        self.caption_label.set_selectable(False)
+        self._apply_font()
+        self.caption_label.set_markup(
+            "<span foreground='#9ca3af' style='italic'>Waiting for speech…</span>"
+        )
+        outer.pack_start(self.caption_label, True, True, 0)
+
+        self._reposition_bottom_center()
+
+    def _on_draw_background(self, widget: Gtk.Widget, cr: Any) -> bool:
+        alloc = widget.get_allocation()
+        w, h = float(alloc.width), float(alloc.height)
+        r = 12.0
+        cr.set_operator(1)  # CAIRO_OPERATOR_SOURCE -> clear alpha
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(2)  # CAIRO_OPERATOR_OVER
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -1.5707963, 0.0)
+        cr.arc(w - r, h - r, r, 0.0, 1.5707963)
+        cr.arc(r, h - r, r, 1.5707963, 3.1415926)
+        cr.arc(r, r, r, 3.1415926, 4.7123889)
+        cr.close_path()
+        cr.set_source_rgba(0.08, 0.09, 0.12, self._bg_opacity)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        return False
+
+    def _on_button_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        if event.button == 1:
+            self.begin_move_drag(event.button, int(event.x_root), int(event.y_root), event.time)
+            return True
+        return False
+
+    def _reposition_bottom_center(self) -> None:
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        monitor = display.get_primary_monitor()
+        if monitor is None and display.get_n_monitors() > 0:
+            monitor = display.get_monitor(0)
+        if monitor is None:
+            return
+        geom = monitor.get_geometry()
+        width = min(820, max(480, geom.width - 120))
+        self.set_default_size(width, 112)
+        x = geom.x + (geom.width - width) // 2
+        y = geom.y + geom.height - 170
+        self.move(x, y)
+
+    def _apply_font(self) -> None:
+        desc = Pango.FontDescription.from_string(f"Sans {self._font_size}")
+        self.caption_label.override_font(desc)
+        self.caption_label.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1.0, 1.0, 1.0, 0.98))
+
+    def set_appearance(
+        self,
+        *,
+        font_size: Optional[int] = None,
+        opacity: Optional[float] = None,
+        show_speaker_labels: Optional[bool] = None,
+    ) -> None:
+        """Update font size, background opacity, and speaker label visibility live."""
+        if font_size is not None:
+            self._font_size = max(12, min(42, int(font_size)))
+            self._apply_font()
+        if opacity is not None:
+            self._bg_opacity = max(0.3, min(1.0, float(opacity)))
+            self.queue_draw()
+        if show_speaker_labels is not None:
+            self._show_speaker_labels = bool(show_speaker_labels)
+
+    def set_sources(self, sources: list[AudioSource], active_id: str) -> None:
+        """Refresh the inline audio-source dropdown without triggering a switch."""
+        self._syncing_source = True
+        try:
+            self.source_combo.remove_all()
+            for src in sources:
+                self.source_combo.append(src.id, src.label)
+            if not self.source_combo.set_active_id(active_id) and sources:
+                self.source_combo.set_active(0)
+        finally:
+            self._syncing_source = False
+
+    def set_active_source_id(self, source_id: str) -> None:
+        """Reflect an audio-source change made in the Studio window."""
+        self._syncing_source = True
+        try:
+            self.source_combo.set_active_id(source_id)
+        finally:
+            self._syncing_source = False
+
+    def _on_source_combo_changed(self, combo: Gtk.ComboBoxText) -> None:
+        if self._syncing_source:
+            return
+        source_id = combo.get_active_id()
+        if source_id and self._on_source_selected is not None:
+            self._on_source_selected(source_id)
+
+    def update_status(self, state: str, *, recording_screen: bool) -> None:
+        """Update status dot and Pause/Resume label."""
+        if state == "paused":
+            self.status_label.set_markup(
+                "<span foreground='#e5a50a' weight='bold'>❚❚ PAUSED</span>"
+            )
+            self.pause_btn.set_label("Resume")
+        elif state == "running":
+            if recording_screen:
+                self.status_label.set_markup(
+                    "<span foreground='#e01b24' weight='bold'>● REC</span>"
+                )
+            else:
+                self.status_label.set_markup(
+                    "<span foreground='#26a269' weight='bold'>● LIVE</span>"
+                )
+            self.pause_btn.set_label("Pause")
+        elif state == "preparing":
+            self.status_label.set_markup("<span foreground='#7cc4ff' weight='bold'>… INIT</span>")
+        elif state == "stopping":
+            self.status_label.set_markup("<span foreground='#e5a50a' weight='bold'>… SAVING</span>")
+        else:
+            self.status_label.set_markup("<span foreground='#9ca3af' weight='bold'>○ IDLE</span>")
+
+    def update_elapsed(self, seconds: float) -> None:
+        self.elapsed_label.set_text(_format_elapsed(seconds))
+
+    def update_level(self, level: float) -> None:
+        self.level_bar.set_value(max(0.0, min(100.0, level)))
+
+    def update_subtitle(
+        self,
+        cues: list[SubtitleCue],
+        active_final: str,
+        active_interim: str,
+        active_speaker: Optional[str],
+    ) -> None:
+        markup = build_subtitle_markup(
+            cues,
+            active_final,
+            active_interim,
+            active_speaker,
+            show_speaker_labels=self._show_speaker_labels,
+        )
+        self.caption_label.set_markup(markup)
+
+
+class SubtitleStudioWindow(Gtk.Window):
+    """Control window for Live Subtitles, Screen Recording, and Live Audio Switching."""
+
+    def __init__(
+        self,
+        config_manager: Any,
+        speech_engine: Any,
+        *,
+        on_open_settings: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        super().__init__(title="Vocalinux — Live Subtitles & Screen Recording")
+        self.config_manager = config_manager
+        self.speech_engine = speech_engine
+        self._on_open_settings = on_open_settings
+        self.set_default_size(680, 620)
+        self.set_border_width(14)
+
+        self._sources: list[AudioSource] = [default_audio_source()]
+        self._session: Optional[SubtitleRecordingSession] = None
+        self._last_result: Optional[SessionResult] = None
+        self._syncing_source = False
+
+        self._overlay = SubtitleOverlay(
+            font_size=int(self.config_manager.get("subtitle", "font_size", 20)),
+            opacity=float(self.config_manager.get("subtitle", "opacity", 0.82)),
+            show_speaker_labels=bool(
+                self.config_manager.get("subtitle", "show_speaker_labels", True)
+            ),
+            on_source_selected=self._on_source_selected_id,
+            on_pause_toggle=self._on_pause_resume_clicked,
+            on_stop=self._on_stop_clicked,
+            on_open_studio=self._present_studio,
+        )
+
+        self._build_ui()
+        self._refresh_audio_sources()
+        self._refresh_soniox_status()
+        self.connect("delete-event", self._on_delete_event)
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(root)
+
+        # Header / live status
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.state_label = Gtk.Label(xalign=0)
+        self.state_label.set_markup("<b>Ready</b> — choose an audio source and mode to start")
+        header.pack_start(self.state_label, True, True, 0)
+
+        self.elapsed_label = Gtk.Label(label="00:00")
+        header.pack_start(self.elapsed_label, False, False, 0)
+
+        self.level_bar = Gtk.LevelBar()
+        self.level_bar.set_min_value(0.0)
+        self.level_bar.set_max_value(100.0)
+        self.level_bar.set_size_request(110, 10)
+        self.level_bar.set_valign(Gtk.Align.CENTER)
+        header.pack_start(self.level_bar, False, False, 0)
+        root.pack_start(header, False, False, 0)
+
+        # Audio Source (always live-switchable)
+        audio_frame = Gtk.Frame(label="Audio Source (switchable live during recording)")
+        audio_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        audio_box.set_border_width(10)
+        self.source_combo = Gtk.ComboBoxText()
+        self.source_combo.connect("changed", self._on_studio_source_changed)
+        audio_box.pack_start(self.source_combo, True, True, 0)
+
+        refresh_btn = Gtk.Button(label="Refresh")
+        refresh_btn.set_tooltip_text("Re-scan microphones and system audio monitors")
+        refresh_btn.connect("clicked", lambda *_a: self._refresh_audio_sources())
+        audio_box.pack_start(refresh_btn, False, False, 0)
+        audio_frame.add(audio_box)
+        root.pack_start(audio_frame, False, False, 0)
+
+        # Mode & Transcription Engine
+        opts_frame = Gtk.Frame(label="Mode & Transcription")
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        grid.set_border_width(10)
+        opts_frame.add(grid)
+
+        row = 0
+        grid.attach(Gtk.Label(label="Mode:", xalign=0), 0, row, 1, 1)
+        self.mode_combo = Gtk.ComboBoxText()
+        self.mode_combo.append("record_and_subtitle", "Screen Recording + Live Subtitles")
+        self.mode_combo.append("subtitle_only", "Live Subtitles Only")
+        saved_record = bool(self.config_manager.get("subtitle", "record_screen", True))
+        self.mode_combo.set_active_id("record_and_subtitle" if saved_record else "subtitle_only")
+        self.mode_combo.connect("changed", self._on_mode_changed)
+        grid.attach(self.mode_combo, 1, row, 2, 1)
+
+        row += 1
+        grid.attach(Gtk.Label(label="Engine:", xalign=0), 0, row, 1, 1)
+        self.engine_combo = Gtk.ComboBoxText()
+        active_engine = getattr(self.speech_engine, "engine", "whisper_cpp")
+        self.engine_combo.append("active", f"Active engine ({active_engine})")
+        self.engine_combo.append("soniox", "Soniox Real-time (streaming)")
+        saved_use_soniox = bool(
+            self.config_manager.get("subtitle", "use_soniox_when_configured", False)
+        )
+        self.engine_combo.set_active_id(
+            "soniox" if (saved_use_soniox or active_engine == "soniox") else "active"
+        )
+        self.engine_combo.connect("changed", lambda *_a: self._refresh_soniox_status())
+        grid.attach(self.engine_combo, 1, row, 1, 1)
+
+        config_soniox_btn = Gtk.Button(label="Configure…")
+        config_soniox_btn.set_tooltip_text("Open Settings → Speech Model to configure Soniox")
+        config_soniox_btn.connect(
+            "clicked",
+            lambda *_a: self._on_open_settings and self._on_open_settings("model"),
+        )
+        grid.attach(config_soniox_btn, 2, row, 1, 1)
+
+        row += 1
+        self.soniox_hint_label = Gtk.Label(xalign=0, wrap=True)
+        self.soniox_hint_label.set_line_wrap(True)
+        grid.attach(self.soniox_hint_label, 1, row, 2, 1)
+
+        row += 1
+        grid.attach(Gtk.Label(label="Language:", xalign=0), 0, row, 1, 1)
+        self.lang_combo = Gtk.ComboBoxText()
+        for code, info in SUPPORTED_LANGUAGES.items():
+            label = (
+                info["name"]
+                if isinstance(info, dict) and isinstance(info.get("name"), str)
+                else code
+            )
+            self.lang_combo.append(code, str(label))
+        saved_lang = self.config_manager.get("speech_recognition", "language", "auto")
+        if not self.lang_combo.set_active_id(saved_lang):
+            self.lang_combo.set_active_id("auto")
+        grid.attach(self.lang_combo, 1, row, 1, 1)
+
+        self.speaker_check = Gtk.CheckButton(label="Speaker labels (Soniox)")
+        self.speaker_check.set_active(
+            bool(self.config_manager.get("subtitle", "show_speaker_labels", True))
+        )
+        self.speaker_check.connect("toggled", self._on_appearance_changed)
+        grid.attach(self.speaker_check, 2, row, 1, 1)
+
+        root.pack_start(opts_frame, False, False, 0)
+
+        # Screen Recording Settings
+        self.rec_frame = Gtk.Frame(label="Screen Recording & Output")
+        rec_grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        rec_grid.set_border_width(10)
+        self.rec_frame.add(rec_grid)
+
+        backend_id, backend_desc = detect_screen_recorder_backend()
+        backend_color = "#26a269" if backend_id else "#e5a50a"
+        self.backend_label = Gtk.Label(xalign=0, wrap=True)
+        self.backend_label.set_markup(
+            f"<span foreground='{backend_color}'>Backend:</span> {html.escape(backend_desc)}"
+        )
+        rec_grid.attach(self.backend_label, 0, 0, 3, 1)
+
+        rec_grid.attach(Gtk.Label(label="Format:", xalign=0), 0, 1, 1, 1)
+        self.format_combo = Gtk.ComboBoxText()
+        self.format_combo.append("mkv", "MKV (recommended — resilient, native SRT)")
+        self.format_combo.append("mp4", "MP4 (H.264 + AAC + mov_text)")
+        saved_fmt = self.config_manager.get("subtitle", "container_format", "mkv")
+        self.format_combo.set_active_id("mp4" if saved_fmt == "mp4" else "mkv")
+        rec_grid.attach(self.format_combo, 1, 1, 2, 1)
+
+        self.embed_subs_check = Gtk.CheckButton(label="Embed subtitle track into video")
+        self.embed_subs_check.set_active(
+            bool(self.config_manager.get("subtitle", "embed_subtitles", True))
+        )
+        rec_grid.attach(self.embed_subs_check, 0, 2, 2, 1)
+
+        self.save_transcript_check = Gtk.CheckButton(label="Save .srt / .vtt / .txt files")
+        self.save_transcript_check.set_active(
+            bool(self.config_manager.get("subtitle", "save_transcript", True))
+        )
+        rec_grid.attach(self.save_transcript_check, 2, 2, 1, 1)
+
+        rec_grid.attach(Gtk.Label(label="Output folder:", xalign=0), 0, 3, 1, 1)
+        self.output_chooser = Gtk.FileChooserButton(
+            title="Select Recording Output Folder",
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        initial_dir = self.config_manager.get("subtitle", "output_dir", "") or DEFAULT_OUTPUT_DIR
+        os.makedirs(initial_dir, exist_ok=True)
+        self.output_chooser.set_current_folder(initial_dir)
+        rec_grid.attach(self.output_chooser, 1, 3, 2, 1)
+
+        root.pack_start(self.rec_frame, False, False, 0)
+
+        # Overlay Appearance
+        look_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        look_box.pack_start(Gtk.Label(label="Subtitle font size:"), False, False, 0)
+        self.font_spin = Gtk.SpinButton.new_with_range(12, 42, 1)
+        self.font_spin.set_value(int(self.config_manager.get("subtitle", "font_size", 20)))
+        self.font_spin.connect("value-changed", self._on_appearance_changed)
+        look_box.pack_start(self.font_spin, False, False, 0)
+
+        look_box.pack_start(Gtk.Label(label="Opacity:"), False, False, 0)
+        self.opacity_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.3, 1.0, 0.05)
+        self.opacity_scale.set_value(float(self.config_manager.get("subtitle", "opacity", 0.82)))
+        self.opacity_scale.set_draw_value(False)
+        self.opacity_scale.set_size_request(110, -1)
+        self.opacity_scale.connect("value-changed", self._on_appearance_changed)
+        look_box.pack_start(self.opacity_scale, False, False, 0)
+
+        self.overlay_toggle = Gtk.CheckButton(label="Show overlay")
+        self.overlay_toggle.set_active(True)
+        self.overlay_toggle.connect("toggled", self._on_overlay_toggled)
+        look_box.pack_end(self.overlay_toggle, False, False, 0)
+        root.pack_start(look_box, False, False, 0)
+
+        # Live Transcript View
+        trans_frame = Gtk.Frame(label="Live Transcript")
+        trans_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        trans_box.set_border_width(8)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_shadow_type(Gtk.ShadowType.IN)
+        scroll.set_min_content_height(150)
+        self.transcript_view = Gtk.TextView()
+        self.transcript_view.set_editable(False)
+        self.transcript_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.transcript_buffer = self.transcript_view.get_buffer()
+        scroll.add(self.transcript_view)
+        trans_box.pack_start(scroll, True, True, 0)
+
+        trans_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        copy_btn = Gtk.Button(label="Copy Transcript")
+        copy_btn.connect("clicked", self._on_copy_transcript)
+        trans_actions.pack_start(copy_btn, False, False, 0)
+
+        open_btn = Gtk.Button(label="Open Output Folder")
+        open_btn.connect("clicked", self._on_open_output_folder)
+        trans_actions.pack_start(open_btn, False, False, 0)
+
+        clear_btn = Gtk.Button(label="Clear")
+        clear_btn.connect("clicked", lambda *_a: self.transcript_buffer.set_text(""))
+        trans_actions.pack_end(clear_btn, False, False, 0)
+        trans_box.pack_start(trans_actions, False, False, 0)
+
+        trans_frame.add(trans_box)
+        root.pack_start(trans_frame, True, True, 0)
+
+        # Primary Actions
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.start_btn = Gtk.Button(label="Start Recording & Subtitles")
+        self.start_btn.get_style_context().add_class("suggested-action")
+        self.start_btn.connect("clicked", self._on_start_clicked)
+        actions.pack_start(self.start_btn, True, True, 0)
+
+        self.pause_btn = Gtk.Button(label="Pause")
+        self.pause_btn.set_sensitive(False)
+        self.pause_btn.connect("clicked", lambda *_a: self._on_pause_resume_clicked())
+        actions.pack_start(self.pause_btn, False, False, 0)
+
+        self.stop_btn = Gtk.Button(label="Stop & Save")
+        self.stop_btn.get_style_context().add_class("destructive-action")
+        self.stop_btn.set_sensitive(False)
+        self.stop_btn.connect("clicked", lambda *_a: self._on_stop_clicked())
+        actions.pack_start(self.stop_btn, False, False, 0)
+
+        root.pack_start(actions, False, False, 0)
+        self._update_mode_ui()
+
+    def _present_studio(self) -> None:
+        self.show_all()
+        self.deiconify()
+        self.present()
+
+    def _refresh_soniox_status(self) -> None:
+        want_soniox = self.engine_combo.get_active_id() == "soniox"
+        api_key = resolve_soniox_api_key(getattr(self.speech_engine, "soniox_api_key", ""))
+        if want_soniox and not api_key:
+            self.soniox_hint_label.set_markup(
+                "<span foreground='#e5a50a'>⚠ Set Soniox API key in Settings → Speech Model "
+                "or SONIOX_API_KEY env var.</span>"
+            )
+        elif want_soniox:
+            model = getattr(self.speech_engine, "soniox_model", "stt-rt-v6")
+            self.soniox_hint_label.set_markup(
+                f"<span foreground='#26a269'>✓ Soniox ready ({html.escape(model)})</span>"
+            )
+        else:
+            self.soniox_hint_label.set_text(
+                "Uses chunked transcription with your configured speech engine."
+            )
+
+    def _refresh_audio_sources(self) -> None:
+        saved_id = (
+            self._session.current_source.id
+            if self._session is not None
+            else self.config_manager.get("subtitle", "audio_source_id", "default")
+        )
+        self._sources = list_audio_sources()
+        self._syncing_source = True
+        try:
+            self.source_combo.remove_all()
+            for src in self._sources:
+                self.source_combo.append(src.id, src.label)
+            if not self.source_combo.set_active_id(saved_id) and self._sources:
+                self.source_combo.set_active(0)
+            active_id = self.source_combo.get_active_id() or "default"
+        finally:
+            self._syncing_source = False
+        self._overlay.set_sources(self._sources, active_id)
+
+    def _get_source_by_id(self, source_id: str) -> AudioSource:
+        for src in self._sources:
+            if src.id == source_id:
+                return src
+        return default_audio_source()
+
+    def _on_studio_source_changed(self, combo: Gtk.ComboBoxText) -> None:
+        if self._syncing_source:
+            return
+        source_id = combo.get_active_id()
+        if source_id:
+            self._on_source_selected_id(source_id)
+
+    def _on_source_selected_id(self, source_id: str) -> None:
+        src = self._get_source_by_id(source_id)
+        self.config_manager.set("subtitle", "audio_source_id", src.id)
+        self.config_manager.save_config()
+
+        self._syncing_source = True
+        try:
+            self.source_combo.set_active_id(src.id)
+        finally:
+            self._syncing_source = False
+        self._overlay.set_active_source_id(src.id)
+
+        if self._session is not None:
+            self._session.switch_audio_source(src)
+
+    def _on_mode_changed(self, _combo: Gtk.ComboBoxText) -> None:
+        self._update_mode_ui()
+
+    def _update_mode_ui(self) -> None:
+        rec = self.mode_combo.get_active_id() == "record_and_subtitle"
+        self.format_combo.set_sensitive(rec)
+        self.embed_subs_check.set_sensitive(rec)
+        running = self._session is not None and self._session.state in (
+            "preparing",
+            "running",
+            "paused",
+            "stopping",
+        )
+        if not running:
+            self.start_btn.set_label(
+                "Start Recording & Subtitles" if rec else "Start Live Subtitles"
+            )
+
+    def _on_appearance_changed(self, *_args: Any) -> None:
+        font_size = int(self.font_spin.get_value())
+        opacity = float(self.opacity_scale.get_value())
+        speakers = bool(self.speaker_check.get_active())
+        self.config_manager.set("subtitle", "font_size", font_size)
+        self.config_manager.set("subtitle", "opacity", opacity)
+        self.config_manager.set("subtitle", "show_speaker_labels", speakers)
+        self.config_manager.save_config()
+        self._overlay.set_appearance(
+            font_size=font_size,
+            opacity=opacity,
+            show_speaker_labels=speakers,
+        )
+
+    def _on_overlay_toggled(self, check: Gtk.CheckButton) -> None:
+        if check.get_active() and self._session is not None:
+            self._overlay.show_all()
+        else:
+            self._overlay.hide()
+
+    def _save_preferences(self) -> None:
+        rec = self.mode_combo.get_active_id() == "record_and_subtitle"
+        self.config_manager.set("subtitle", "record_screen", rec)
+        self.config_manager.set(
+            "subtitle", "container_format", self.format_combo.get_active_id() or "mkv"
+        )
+        self.config_manager.set("subtitle", "embed_subtitles", self.embed_subs_check.get_active())
+        self.config_manager.set(
+            "subtitle", "save_transcript", self.save_transcript_check.get_active()
+        )
+        self.config_manager.set(
+            "subtitle", "output_dir", self.output_chooser.get_filename() or DEFAULT_OUTPUT_DIR
+        )
+        self.config_manager.set(
+            "subtitle",
+            "use_soniox_when_configured",
+            self.engine_combo.get_active_id() == "soniox",
+        )
+        self.config_manager.save_config()
+
+    def _on_start_clicked(self, _btn: Gtk.Button) -> None:
+        if self._session is not None and self._session.state != "idle":
+            return
+        self._save_preferences()
+        self._refresh_soniox_status()
+
+        record_screen = self.mode_combo.get_active_id() == "record_and_subtitle"
+        use_soniox = self.engine_combo.get_active_id() == "soniox"
+        if use_soniox and not resolve_soniox_api_key(
+            getattr(self.speech_engine, "soniox_api_key", "")
+        ):
+            self.state_label.set_markup(
+                "<span foreground='#e5a50a'><b>Missing Soniox API key.</b></span> "
+                "Configure it in Settings → Speech Model or set SONIOX_API_KEY."
+            )
+            return
+
+        source_id = self.source_combo.get_active_id() or "default"
+        src = self._get_source_by_id(source_id)
+        output_dir = self.output_chooser.get_filename() or DEFAULT_OUTPUT_DIR
+        self.transcript_buffer.set_text("")
+
+        session = SubtitleRecordingSession(
+            self.speech_engine,
+            audio_source=src,
+            record_screen=record_screen,
+            output_dir=output_dir,
+            container_format=self.format_combo.get_active_id() or "mkv",
+            fps=int(self.config_manager.get("subtitle", "fps", 30)),
+            embed_subtitles=self.embed_subs_check.get_active(),
+            save_transcript=self.save_transcript_check.get_active(),
+            use_soniox=use_soniox,
+            language=self.lang_combo.get_active_id() or "auto",
+            show_speaker_labels=self.speaker_check.get_active(),
+            on_subtitle=lambda c, af, ai, sp: GLib.idle_add(
+                self._on_subtitle_update, c, af, ai, sp
+            ),
+            on_level=lambda lvl: GLib.idle_add(self._on_level_update, lvl),
+            on_state=lambda st, msg: GLib.idle_add(self._on_state_update, st, msg, record_screen),
+            on_elapsed=lambda secs: GLib.idle_add(self._on_elapsed_update, secs),
+            on_source_changed=lambda new_src: GLib.idle_add(
+                self._on_session_source_changed, new_src
+            ),
+        )
+        self._session = session
+        self.start_btn.set_sensitive(False)
+        self.mode_combo.set_sensitive(False)
+        self.engine_combo.set_sensitive(False)
+        self.lang_combo.set_sensitive(False)
+        self.format_combo.set_sensitive(False)
+        self.embed_subs_check.set_sensitive(False)
+        self.save_transcript_check.set_sensitive(False)
+        self.output_chooser.set_sensitive(False)
+
+        if self.overlay_toggle.get_active():
+            self._overlay.set_sources(self._sources, src.id)
+            self._overlay.update_status("preparing", recording_screen=record_screen)
+            self._overlay.show_all()
+
+        def _worker() -> None:
+            ok, err = session.start()
+            if not ok:
+                GLib.idle_add(self._on_start_failed, err)
+
+        threading.Thread(target=_worker, name="subtitle-start", daemon=True).start()
+
+    def _on_start_failed(self, message: str) -> bool:
+        self._session = None
+        self._overlay.hide()
+        self._set_idle_controls()
+        self.state_label.set_markup(
+            f"<span foreground='#e5a50a'>{html.escape(message or 'Could not start session.')}</span>"
+        )
+        return False
+
+    def _set_idle_controls(self) -> None:
+        self.start_btn.set_sensitive(True)
+        self.pause_btn.set_sensitive(False)
+        self.pause_btn.set_label("Pause")
+        self.stop_btn.set_sensitive(False)
+        self.mode_combo.set_sensitive(True)
+        self.engine_combo.set_sensitive(True)
+        self.lang_combo.set_sensitive(True)
+        self.save_transcript_check.set_sensitive(True)
+        self.output_chooser.set_sensitive(True)
+        self._update_mode_ui()
+
+    def _on_pause_resume_clicked(self) -> None:
+        if self._session is None:
+            return
+        if self._session.state == "running":
+            self._session.pause()
+            self.pause_btn.set_label("Resume")
+        elif self._session.state == "paused":
+            self._session.resume()
+            self.pause_btn.set_label("Pause")
+
+    def _on_stop_clicked(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        self.stop_btn.set_sensitive(False)
+        self.pause_btn.set_sensitive(False)
+
+        def _stop_worker() -> None:
+            result = session.stop()
+            GLib.idle_add(self._on_session_finished, result)
+
+        threading.Thread(target=_stop_worker, name="subtitle-stop", daemon=True).start()
+
+    def _on_session_finished(self, result: SessionResult) -> bool:
+        self._session = None
+        self._last_result = result
+        self._overlay.hide()
+        self._set_idle_controls()
+        self.level_bar.set_value(0.0)
+
+        saved_items: list[str] = []
+        if result.video_path:
+            saved_items.append(os.path.basename(result.video_path))
+        if result.srt_path:
+            saved_items.append(os.path.basename(result.srt_path))
+        if saved_items:
+            summary = (
+                f"<b>Saved:</b> {html.escape(', '.join(saved_items))} ({result.cue_count} cues)"
+            )
+        else:
+            summary = f"Stopped ({result.cue_count} cues)"
+        if result.warnings:
+            summary += f" — <span foreground='#e5a50a'>{html.escape(result.warnings[-1])}</span>"
+        self.state_label.set_markup(summary)
+        return False
+
+    def _on_subtitle_update(
+        self,
+        cues: list[SubtitleCue],
+        active_final: str,
+        active_interim: str,
+        active_speaker: Optional[str],
+    ) -> bool:
+        self._overlay.update_subtitle(cues, active_final, active_interim, active_speaker)
+
+        lines: list[str] = []
+        show_sp = self.speaker_check.get_active()
+        for cue in cues:
+            stamp = format_timestamp_txt(cue.start_ms)
+            sp = f"[Speaker {cue.speaker}] " if (show_sp and cue.speaker) else ""
+            lines.append(f"[{stamp}] {sp}{cue.text.strip()}")
+        live = (active_final + (" " + active_interim if active_interim else "")).strip()
+        if live:
+            sp = f"[Speaker {active_speaker}] " if (show_sp and active_speaker) else ""
+            lines.append(f"[LIVE] {sp}{live}")
+        self.transcript_buffer.set_text("\n".join(lines))
+        end_iter = self.transcript_buffer.get_end_iter()
+        mark = self.transcript_buffer.create_mark(None, end_iter, False)
+        self.transcript_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+        return False
+
+    def _on_level_update(self, level: float) -> bool:
+        self.level_bar.set_value(max(0.0, min(100.0, level)))
+        self._overlay.update_level(level)
+        return False
+
+    def _on_elapsed_update(self, seconds: float) -> bool:
+        self.elapsed_label.set_text(_format_elapsed(seconds))
+        self._overlay.update_elapsed(seconds)
+        return False
+
+    def _on_state_update(self, state: str, message: str, record_screen: bool) -> bool:
+        self._overlay.update_status(state, recording_screen=record_screen)
+        if state in ("running", "paused"):
+            self.pause_btn.set_sensitive(True)
+            self.stop_btn.set_sensitive(True)
+            self.pause_btn.set_label("Resume" if state == "paused" else "Pause")
+        label = message or state.capitalize()
+        color = "#e01b24" if (state == "running" and record_screen) else "#26a269"
+        if state in ("paused", "stopping"):
+            color = "#e5a50a"
+        elif state == "error":
+            color = "#e01b24"
+        self.state_label.set_markup(
+            f"<span foreground='{color}' weight='bold'>{html.escape(state.upper())}</span> — "
+            f"{html.escape(label)}"
+        )
+        return False
+
+    def _on_session_source_changed(self, new_src: AudioSource) -> bool:
+        self._syncing_source = True
+        try:
+            self.source_combo.set_active_id(new_src.id)
+        finally:
+            self._syncing_source = False
+        self._overlay.set_active_source_id(new_src.id)
+        return False
+
+    def _on_copy_transcript(self, _btn: Gtk.Button) -> None:
+        text = self.transcript_buffer.get_text(
+            self.transcript_buffer.get_start_iter(),
+            self.transcript_buffer.get_end_iter(),
+            False,
+        )
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+
+    def _on_open_output_folder(self, _btn: Gtk.Button) -> None:
+        folder = self.output_chooser.get_filename() or DEFAULT_OUTPUT_DIR
+        os.makedirs(folder, exist_ok=True)
+        try:
+            subprocess.Popen(
+                ["xdg-open", folder],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=host_env(),
+            )
+        except OSError as exc:
+            logger.warning("Failed to open output folder %s: %s", folder, exc)
+
+    def _on_delete_event(self, _widget: Gtk.Widget, _event: Gdk.Event) -> bool:
+        # Keep the overlay alive if a recording/subtitle session is still running.
+        if self._session is not None and self._session.state in ("preparing", "running", "paused"):
+            self.hide()
+            return True
+        self._overlay.hide()
+        return False
+
+    def shutdown(self) -> None:
+        """Stop any running session and destroy windows on application quit."""
+        session = self._session
+        self._session = None
+        if session is not None and session.state != "idle":
+            session.stop()
+        try:
+            self._overlay.destroy()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass

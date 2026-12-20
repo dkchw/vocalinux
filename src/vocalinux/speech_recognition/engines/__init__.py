@@ -18,4 +18,12 @@ try:
 except Exception:
     pass
 
+# Register Soniox real-time streaming engine (stdlib WebSocket, always available).
+try:
+    from .soniox_engine import SonioxEngine
+
+    ENGINES[EngineType.SONIOX] = SonioxEngine
+except Exception:
+    pass
+
 __all__ = ["ENGINES"]

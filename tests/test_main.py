@@ -238,6 +238,12 @@ class TestMainModule(unittest.TestCase):
                 remote_api_key="",
                 remote_api_endpoint="/inference",
                 remote_api_model="whisper-1",
+                soniox_api_key="",
+                soniox_model="stt-rt-v6",
+                soniox_language_hints="",
+                soniox_enable_diarization=True,
+                soniox_enable_language_id=True,
+                soniox_context="",
             )
             mock_text.assert_called_once_with(wayland_mode=True)
             mock_action_handler.assert_called_once_with(mock_text_instance)

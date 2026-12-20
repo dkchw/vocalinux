@@ -966,19 +966,6 @@ class TestSettingsSearch(unittest.TestCase):
         self.assertIn("self.sidebar_listbox.select_row(page.sidebar_row)", source)
         self.assertIn("self.settings_stack.set_visible_child_name(page.name)", source)
 
-    def test_failed_update_check_clears_pending_before_hiding_badge(self):
-        """Failed About lookup must clear _pending_update so search cannot revive New."""
-        source = self._settings_source()
-        fail_block = source.split("if release is None:")[1].split("return False")[0]
-        self.assertIn("self._pending_update = None", fail_block)
-        self.assertIn("self._set_about_update_badge(False)", fail_block)
-        # Search restore must follow _pending_update via the badge helper.
-        restore_body = source.split("def _restore_search_baseline")[1].split("def ")[0]
-        self.assertIn(
-            "self._set_about_update_badge(self._pending_update is not None)",
-            restore_body,
-        )
-
     @staticmethod
     def _settings_source():
         import os
@@ -1104,21 +1091,21 @@ class TestSettingsNavigation(unittest.TestCase):
 
 
 class TestAboutPage(unittest.TestCase):
-    """About page: this app, VocaHQ family, talk-to-us. Updater stays."""
+    """About page: this app, VocaHQ family, talk-to-us. Upstream updater removed."""
 
     @classmethod
     def setUpClass(cls):
         cls.source = TestSettingsSearch._settings_source()
         cls.about = cls.source.split("def _build_about_section")[1].split("\n    def ")[0]
 
-    def test_three_groups_keep_updater(self):
+    def test_about_groups_without_updater(self):
         self.assertIn('title="Vocalinux"', self.about)
         self.assertIn('title="Part of VocaHQ"', self.about)
         self.assertIn('title="Talk to us"', self.about)
-        self.assertIn('title="Updates"', self.about)
-        self.assertIn("What's New", self.about)
-        self.assertIn("_on_check_updates_clicked", self.about)
-        self.assertIn("self.update_channel_combo", self.about)
+        self.assertNotIn('title="Updates"', self.about)
+        self.assertNotIn("What's New", self.about)
+        self.assertNotIn("_on_check_updates_clicked", self.about)
+        self.assertNotIn("self.update_channel_combo", self.about)
 
     def test_product_status_and_honest_network_copy(self):
         self.assertIn("Available now on Linux (X11 and Wayland)", self.about)
@@ -1172,10 +1159,8 @@ class TestAboutPage(unittest.TestCase):
             "Open vocaphone.vocahq.com",
             "Open vocagateway.vocahq.com",
             "Open the Vocalinux GitHub repository",
-            "Open the latest release page",
         ):
             self.assertIn(name, self.source)
-        self.assertIn("_set_accessible_name", self.about)
 
     def test_website_is_product_site_not_only_github(self):
         self.assertIn("VOCALINUX_SITE_URL", self.about)
@@ -1189,19 +1174,11 @@ class TestAboutPage(unittest.TestCase):
         self.assertIn("Open the Vocalinux GitHub repository", self.about)
         self.assertLess(self.about.find('label="Website"'), self.about.find('label="Source code"'))
 
-    def test_talk_to_us_sits_above_updates(self):
-        self.assertLess(self.about.find('title="Talk to us"'), self.about.find('title="Updates"'))
-        self.assertLess(
-            self.about.find("self.about_tab.pack_start(talk_group"),
-            self.about.find("self.about_tab.pack_start(updates_group"),
-        )
-
-    def test_channel_check_shares_one_row(self):
-        self.assertIn("_combo_with_suffix", self.about)
-        self.assertIn("self.check_updates_btn", self.about)
-        self.assertNotIn('title="Status"', self.about)
-        self.assertNotIn('title="Latest Release"', self.about)
-        self.assertIn("self.latest_release_row = self.release_notes_row", self.about)
+    def test_no_update_checker_controls_in_about(self):
+        self.assertNotIn("self.check_updates_btn", self.about)
+        self.assertNotIn("self.update_status_row", self.about)
+        self.assertNotIn("self.release_notes_group", self.about)
+        self.assertNotIn("self.latest_release_row", self.about)
 
     def test_family_uses_platform_icons(self):
         self.assertIn("def _family_tile", self.source)
@@ -1245,9 +1222,9 @@ class TestAboutPage(unittest.TestCase):
             VOCAHQ_DISCORD_URL,
             VOCAHQ_X_URL,
             VOCAHQ_MAILTO_URL,
-            "https://github.com/VocaHQ/vocalinux/releases/tag/v0.15.0",
         ):
             self.assertTrue(_can_open_url(url), url)
+        self.assertFalse(_can_open_url("https://github.com/VocaHQ/vocalinux/releases/tag/v0.15.0"))
         self.assertFalse(_can_open_url("https://evil.example/payload"))
         self.assertFalse(_can_open_url("mailto:evil@example.com"))
         self.assertFalse(_can_open_url(""))

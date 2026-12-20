@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     import numpy as np
@@ -1152,6 +1152,19 @@ class SpeechRecognitionManager:
         self.remote_api_model = kwargs.get("remote_api_model", "whisper-1")
         self._http_session = None
 
+        # Soniox real-time streaming settings
+        self.soniox_api_key = kwargs.get("soniox_api_key", "")
+        self.soniox_model = kwargs.get("soniox_model", "stt-rt-v6")
+        self.soniox_language_hints = kwargs.get("soniox_language_hints", "")
+        self.soniox_enable_diarization = bool(kwargs.get("soniox_enable_diarization", True))
+        self.soniox_enable_language_id = bool(kwargs.get("soniox_enable_language_id", True))
+        self.soniox_context = kwargs.get("soniox_context", "")
+        self._soniox_engine = None
+        self._soniox_session = None
+        self._soniox_pending_final: list[str] = []
+        self._soniox_pending_lock = threading.Lock()
+        self._partial_text_callbacks: list[Callable[[str], None]] = []
+
         self._faster_whisper_engine = None
 
         # Audio diagnostics tracking
@@ -1199,6 +1212,8 @@ class SpeechRecognitionManager:
             self._init_faster_whisper()
         elif engine == "remote_api":
             self._init_remote_api()
+        elif engine == "soniox":
+            self._init_soniox()
         else:
             raise ValueError(f"Unsupported speech recognition engine: {engine}")
 
@@ -1222,6 +1237,8 @@ class SpeechRecognitionManager:
             self._init_faster_whisper()
         elif self.engine == "remote_api":
             self._init_remote_api()
+        elif self.engine == "soniox":
+            self._init_soniox()
         else:
             raise ValueError(f"Unsupported speech recognition engine: {self.engine}")
 
@@ -1253,6 +1270,12 @@ class SpeechRecognitionManager:
         "remote_api_key",
         "remote_api_endpoint",
         "remote_api_model",
+        "soniox_api_key",
+        "soniox_model",
+        "soniox_language_hints",
+        "soniox_enable_diarization",
+        "soniox_enable_language_id",
+        "soniox_context",
     )
 
     def _snapshot_reconfigure_state(self) -> dict[str, object]:
@@ -2391,6 +2414,133 @@ class SpeechRecognitionManager:
         self._model_initialized = True
         logger.info("Remote API engine setup complete.")
 
+    def _init_soniox(self):
+        """Initialize the Soniox real-time streaming engine."""
+        from .engines.soniox_engine import SonioxEngine
+
+        engine = SonioxEngine(
+            api_key=self.soniox_api_key,
+            model=self.soniox_model,
+            language=self.language,
+            language_hints=self.soniox_language_hints,
+            enable_speaker_diarization=self.soniox_enable_diarization,
+            enable_language_identification=self.soniox_enable_language_id,
+            context=self.soniox_context,
+        )
+        if not engine.effective_api_key:
+            logger.warning(
+                "Soniox API key not set. Configure it in Settings → Speech Model or set SONIOX_API_KEY."
+            )
+            self._soniox_engine = engine
+            self._model_initialized = False
+            return
+
+        engine.init()
+        self._soniox_engine = engine
+        self._model_initialized = True
+        logger.info("Soniox real-time engine setup complete (model=%s).", engine.model)
+
+    def _transcribe_with_soniox(self, audio_buffer: list[bytes]) -> str:
+        """Transcribe a buffered audio segment using Soniox."""
+        if self._soniox_engine is None:
+            logger.error("Soniox engine not initialized")
+            return ""
+        try:
+            return self._soniox_engine.transcribe(audio_buffer)
+        except Exception as exc:
+            logger.error("Soniox transcription failed: %s", exc, exc_info=True)
+            return ""
+
+    def _on_soniox_stream_event(self, event) -> None:
+        """Handle a live token update from an active Soniox dictation session."""
+        with self._soniox_pending_lock:
+            if event.final_text:
+                self._soniox_pending_final.append(event.final_text)
+            preview = "".join(self._soniox_pending_final) + (event.non_final_text or "")
+            utterance_to_emit = ""
+            if self._recognition_mode == "toggle" and event.utterance_ended:
+                utterance_to_emit = "".join(self._soniox_pending_final).strip()
+                self._soniox_pending_final.clear()
+
+        if preview:
+            for cb in list(self._partial_text_callbacks):
+                try:
+                    cb(preview)
+                except Exception:
+                    logger.debug("Partial text callback error", exc_info=True)
+
+        if utterance_to_emit:
+            self._emit_recognized_text(utterance_to_emit)
+
+    def _on_soniox_stream_error(self, message: str) -> None:
+        """Surface errors from an active Soniox streaming session."""
+        logger.error("Soniox streaming error: %s", message)
+        _show_notification("Soniox Error", message, "dialog-warning")
+
+    def _emit_recognized_text(self, text: str) -> None:
+        """Run optional voice-command processing and dispatch text/action callbacks."""
+        if not text:
+            return
+        if self._voice_commands_enabled:
+            processed_text, actions = self.command_processor.process_text(text)
+        else:
+            processed_text = text.strip()
+            actions = []
+
+        if processed_text:
+            for callback in self.text_callbacks:
+                logger.debug(
+                    f"invoking text callback: {callback.__name__ if hasattr(callback, '__name__') else callback}"
+                )
+                callback(processed_text)
+
+        for action in actions:
+            for callback in self.action_callbacks:
+                callback(action)
+
+    def register_partial_text_callback(self, callback: Callable[[str], None]) -> None:
+        """Register a callback invoked with provisional streaming transcript text."""
+        if callback not in self._partial_text_callbacks:
+            self._partial_text_callbacks.append(callback)
+
+    def unregister_partial_text_callback(self, callback: Callable[[str], None]) -> None:
+        """Remove a previously registered partial-text callback."""
+        if callback in self._partial_text_callbacks:
+            self._partial_text_callbacks.remove(callback)
+
+    def create_soniox_session(
+        self,
+        on_event: Optional[Callable[[Any], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        *,
+        enable_endpoint_detection: bool = True,
+        enable_speaker_diarization: Optional[bool] = None,
+        language: Optional[str] = None,
+    ):
+        """Create a standalone Soniox streaming session (e.g. for live subtitles)."""
+        from .engines.soniox_engine import SonioxEngine
+
+        engine = SonioxEngine(
+            api_key=self.soniox_api_key,
+            model=self.soniox_model,
+            language=language if language is not None else self.language,
+            language_hints=self.soniox_language_hints,
+            enable_speaker_diarization=(
+                self.soniox_enable_diarization
+                if enable_speaker_diarization is None
+                else bool(enable_speaker_diarization)
+            ),
+            enable_language_identification=self.soniox_enable_language_id,
+            context=self.soniox_context,
+        )
+        return engine.create_session(
+            on_event=on_event,
+            on_error=on_error,
+            enable_endpoint_detection=enable_endpoint_detection,
+            enable_speaker_diarization=enable_speaker_diarization,
+            language=language,
+        )
+
     def _transcribe_with_remote_api(self, audio_buffer: list[bytes], session) -> str:
         """Transcribe audio via remote API.
 
@@ -3095,8 +3245,8 @@ class SpeechRecognitionManager:
     @property
     def model_ready(self) -> bool:
         """Check if the model is initialized and ready for recognition."""
-        # Remote API does not need local models
-        if self.engine == "remote_api":
+        # Remote API and Soniox do not need local model weights.
+        if self.engine in ("remote_api", "soniox"):
             return self._model_initialized
         return self._model_initialized and self.model is not None
 
@@ -3177,15 +3327,40 @@ class SpeechRecognitionManager:
         self.audio_buffer = []
         self._segment_queue = queue.Queue(maxsize=32)
 
+        # For Soniox, open a real-time WebSocket session immediately so audio
+        # streams as it is captured instead of waiting for silence/release.
+        if self.engine == "soniox":
+            with self._soniox_pending_lock:
+                self._soniox_pending_final.clear()
+            with self._model_lock:
+                soniox_engine = self._soniox_engine
+            if soniox_engine is not None and soniox_engine.effective_api_key:
+                session = soniox_engine.create_session(
+                    on_event=self._on_soniox_stream_event,
+                    on_error=self._on_soniox_stream_error,
+                    enable_endpoint_detection=(mode == "toggle"),
+                    enable_speaker_diarization=False,
+                    language=self.language,
+                )
+                if session.start(wait_connected=False):
+                    self._soniox_session = session
+                else:
+                    self._soniox_session = None
+            else:
+                self._soniox_session = None
+
         # Start the audio recording thread
         self.audio_thread = threading.Thread(target=self._record_audio)
         self.audio_thread.daemon = True
         self.audio_thread.start()
 
-        # Start the recognition thread
-        self.recognition_thread = threading.Thread(target=self._perform_recognition)
-        self.recognition_thread.daemon = True
-        self.recognition_thread.start()
+        # Start the recognition thread (unused for direct Soniox streaming)
+        if self.engine != "soniox":
+            self.recognition_thread = threading.Thread(target=self._perform_recognition)
+            self.recognition_thread.daemon = True
+            self.recognition_thread.start()
+        else:
+            self.recognition_thread = None
         return True
 
     def stop_recognition(self):
@@ -3207,6 +3382,27 @@ class SpeechRecognitionManager:
         # Play stop sound now that the audio thread is done and cannot capture it.
         # Kept before buffer processing so the cue still feels immediate.
         play_stop_sound()
+
+        # For Soniox real-time streaming, finalize & close the active session.
+        soniox_session = self._soniox_session
+        if self.engine == "soniox":
+            self._soniox_session = None
+            with self._buffer_lock:
+                self.audio_buffer = []
+                self._recording_segment_has_speech = False
+            if soniox_session is not None:
+                try:
+                    soniox_session.finish(wait_timeout=6.0)
+                except Exception as exc:
+                    logger.error("Error finishing Soniox session: %s", exc, exc_info=True)
+            with self._soniox_pending_lock:
+                remaining = "".join(self._soniox_pending_final).strip()
+                self._soniox_pending_final.clear()
+            if remaining:
+                self._emit_recognized_text(remaining)
+            self._recognition_mode = "toggle"
+            self._update_state(RecognitionState.IDLE)
+            return
 
         # Trim only a small tail to avoid the stop sound without clipping the user's final word.
         with self._buffer_lock:
@@ -3426,6 +3622,11 @@ class SpeechRecognitionManager:
 
                         self.audio_buffer.append(data)
 
+                    # Stream chunks straight to Soniox when using real-time dictation.
+                    active_soniox = self._soniox_session
+                    if active_soniox is not None:
+                        active_soniox.send_audio(data)
+
                     # Voice Activity Detection (VAD)
                     audio_data = np.frombuffer(data, dtype=np.int16)
                     volume = np.abs(audio_data).mean()
@@ -3637,36 +3838,16 @@ class SpeechRecognitionManager:
                 return
             text = self._transcribe_with_remote_api(audio_buffer, session)
 
+        elif self.engine == "soniox":
+            text = self._transcribe_with_soniox(audio_buffer)
+
         else:
             logger.error(f"Unknown engine: {self.engine}")
             return
 
         # Process text - either with voice commands or pass through directly
         logger.debug(f"_process_audio_buffer got text='{text[:50] if text else '(empty)'}...'")
-        if text:
-            if self._voice_commands_enabled:
-                # Process with voice commands (original behavior)
-                processed_text, actions = self.command_processor.process_text(text)
-            else:
-                # Voice commands disabled - pass text through directly (Whisper handles punctuation)
-                processed_text = text.strip()
-                actions = []
-
-            # Call text callbacks with processed text
-            logger.debug(
-                f"processed_text='{processed_text[:50] if processed_text else '(empty)'}...', callbacks={len(self.text_callbacks)}"
-            )
-            if processed_text:
-                for callback in self.text_callbacks:
-                    logger.debug(
-                        f"invoking text callback: {callback.__name__ if hasattr(callback, '__name__') else callback}"
-                    )
-                    callback(processed_text)
-
-            # Call action callbacks for each action
-            for action in actions:
-                for callback in self.action_callbacks:
-                    callback(action)
+        self._emit_recognized_text(text)
 
     def _perform_recognition(self):
         """Perform speech recognition in real-time."""
@@ -3872,6 +4053,41 @@ class SpeechRecognitionManager:
         if "remote_api_model" in kwargs:
             self.remote_api_model = kwargs.get("remote_api_model", "whisper-1")
 
+        # Handle Soniox real-time settings
+        soniox_changed = False
+        if "soniox_api_key" in kwargs:
+            new_key = kwargs.get("soniox_api_key", "")
+            if new_key != self.soniox_api_key:
+                self.soniox_api_key = new_key
+                soniox_changed = True
+        if "soniox_model" in kwargs:
+            new_model = kwargs.get("soniox_model", "stt-rt-v6")
+            if new_model != self.soniox_model:
+                self.soniox_model = new_model
+                soniox_changed = True
+        if "soniox_language_hints" in kwargs:
+            new_hints = kwargs.get("soniox_language_hints", "")
+            if new_hints != self.soniox_language_hints:
+                self.soniox_language_hints = new_hints
+                soniox_changed = True
+        if "soniox_enable_diarization" in kwargs:
+            new_diar = bool(kwargs.get("soniox_enable_diarization", True))
+            if new_diar != self.soniox_enable_diarization:
+                self.soniox_enable_diarization = new_diar
+                soniox_changed = True
+        if "soniox_enable_language_id" in kwargs:
+            new_lid = bool(kwargs.get("soniox_enable_language_id", True))
+            if new_lid != self.soniox_enable_language_id:
+                self.soniox_enable_language_id = new_lid
+                soniox_changed = True
+        if "soniox_context" in kwargs:
+            new_ctx = kwargs.get("soniox_context", "")
+            if new_ctx != self.soniox_context:
+                self.soniox_context = new_ctx
+                soniox_changed = True
+        if soniox_changed and self.engine == "soniox":
+            restart_needed = True
+
         self._voice_commands_enabled = self._resolve_voice_commands_enabled()
 
         if restart_needed:
@@ -3902,6 +4118,13 @@ class SpeechRecognitionManager:
                     if self._http_session is not None:
                         self._http_session.close()
                     self._http_session = None
+                if self._soniox_session is not None:
+                    self._soniox_session.close()
+                    self._soniox_session = None
+                if old_engine == "soniox" and self.engine != "soniox":
+                    if self._soniox_engine is not None:
+                        self._soniox_engine.cleanup()
+                    self._soniox_engine = None
                 try:
                     self._init_selected_engine()
                     logger.info("Speech engine re-initialized successfully.")
@@ -4069,6 +4292,15 @@ class SpeechRecognitionManager:
                 except Exception:
                     logger.debug("Error closing HTTP session during unload", exc_info=True)
                 self._http_session = None
+            if self._soniox_session is not None:
+                try:
+                    self._soniox_session.close()
+                except Exception:
+                    logger.debug("Error closing Soniox session during unload", exc_info=True)
+                self._soniox_session = None
+            if self._soniox_engine is not None:
+                self._soniox_engine.cleanup()
+                self._soniox_engine = None
             self._model_initialized = False
 
         if reason == "auto_pause":
@@ -4160,6 +4392,8 @@ class SpeechRecognitionManager:
                     self._init_faster_whisper()
                 elif self.engine == "remote_api":
                     self._init_remote_api()
+                elif self.engine == "soniox":
+                    self._init_soniox()
                 else:
                     logger.error("Cannot reinitialize: unknown engine '%s'", self.engine)
                     return

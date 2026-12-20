@@ -55,15 +55,6 @@ from ..utils.model_choice import (
     size_for_priority,
 )
 from ..utils.paths import models_dir  # noqa: E402
-from ..utils.update_checker import (  # noqa: E402
-    DEFAULT_UPDATE_CHANNEL,
-    ReleaseInfo,
-    fetch_latest_release,
-    format_release_notes,
-    is_trusted_release_url,
-    is_update_available,
-    normalize_channel,
-)
 from ..utils.vosk_model_info import (  # noqa: E402
     SUPPORTED_LANGUAGES,
     VOSK_MODEL_INFO,
@@ -182,6 +173,7 @@ ENGINE_MODELS = {
         "large-v3",
     ],  # faster-whisper models mirror OpenAI Whisper sizes
     "remote_api": [],  # Remote API does not need local models
+    "soniox": [],  # Soniox real-time cloud STT does not need local models
 }
 
 # Tallest the "Unused downloads" list may grow before it starts scrolling
@@ -201,6 +193,7 @@ ENGINE_DISPLAY_NAMES = {
     "parakeet": "Parakeet",
     "faster_whisper": "Faster Whisper",
     "remote_api": "Remote API",
+    "soniox": "Soniox (Real-time)",
 }
 
 
@@ -633,8 +626,8 @@ _SHORTCUT_MODE_COMBO_LABELS = {
 
 
 def _can_open_url(url: str) -> bool:
-    """Return True for GitHub project URLs or the About page allowlist."""
-    return bool(url) and (url in _ABOUT_OPEN_URLS or is_trusted_release_url(url))
+    """Return True for URLs in the About page allowlist."""
+    return bool(url) and url in _ABOUT_OPEN_URLS
 
 
 def _set_accessible_name(widget: Gtk.Widget, name: str) -> None:
@@ -732,6 +725,7 @@ def get_available_engines():
         "parakeet": False,
         "faster_whisper": False,
         "remote_api": False,
+        "soniox": True,  # Pure stdlib TLS WebSocket; always available
     }
 
     # Check VOSK
@@ -1878,7 +1872,6 @@ class SettingsPage:
         self.extras = []
         self.sidebar_row = None
         self.match_count_label = None
-        self.update_badge_label = None
 
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.box.set_margin_top(16)
@@ -2050,8 +2043,6 @@ class SettingsDialog(Gtk.Dialog):
         speech_engine: "SpeechRecognitionManager",
         shortcut_update_callback: callable = None,
         initial_page: Optional[str] = None,
-        pending_update: Optional[ReleaseInfo] = None,
-        update_status_callback: callable = None,
     ):
         super().__init__(title="Vocalinux Settings", transient_for=parent, flags=0)
         # Force window decorations (title-bar close) on all WMs. An in-window
@@ -2063,7 +2054,6 @@ class SettingsDialog(Gtk.Dialog):
         self.config_manager = config_manager
         self.speech_engine = speech_engine
         self.shortcut_update_callback = shortcut_update_callback
-        self.update_status_callback = update_status_callback
         self._test_active = False
         self._test_result = ""
         self._initializing = True  # Flag to prevent auto-apply during initialization
@@ -2093,12 +2083,7 @@ class SettingsDialog(Gtk.Dialog):
         self._engine_for_language_memory = None
         self._applying_settings = False  # Flag to prevent recursive settings application
         self._advanced_prompt_dirty = False
-        self._about_release_url = ""
-        self._update_check_in_progress = False
-        self._update_check_generation = 0
-        self._update_auto_checked = False
         self._initial_page = initial_page
-        self._pending_update = pending_update
 
         # Setup CSS styling
         _setup_css()
@@ -2205,6 +2190,7 @@ class SettingsDialog(Gtk.Dialog):
         self._build_simple_model_section()
         self._build_engine_section()
         self._build_remote_server_section()
+        self._build_soniox_section()
         self._build_audio_section()
         self._build_auto_pause_section()
         self._build_model_keepalive_section()
@@ -2226,12 +2212,6 @@ class SettingsDialog(Gtk.Dialog):
 
         # Show everything first
         self.show_all()
-        # Release notes stay hidden until a successful update check.
-        self.release_notes_group.hide()
-        # Re-hide the About "New" badge if show_all revealed it without a pending update.
-        self._set_about_update_badge(self._pending_update is not None)
-        # Seed About from a tray background check (opens with notes already filled).
-        self._seed_pending_update_ui()
         if self._initial_page:
             self.navigate_to_page(self._initial_page)
         else:
@@ -2281,12 +2261,6 @@ class SettingsDialog(Gtk.Dialog):
         label = Gtk.Label(label=page.title, xalign=0)
         hbox.pack_start(label, True, True, 0)
 
-        update_badge = Gtk.Label(label="New")
-        update_badge.get_style_context().add_class("sidebar-update-badge")
-        update_badge.set_no_show_all(True)
-        update_badge.hide()
-        hbox.pack_end(update_badge, False, False, 0)
-
         match_label = Gtk.Label(label="")
         match_label.get_style_context().add_class("sidebar-match-count")
         match_label.set_no_show_all(True)
@@ -2295,9 +2269,6 @@ class SettingsDialog(Gtk.Dialog):
         row.add(hbox)
         page.sidebar_row = row
         page.match_count_label = match_label
-        page.update_badge_label = update_badge
-        if page.name == "about" and self._pending_update is not None:
-            update_badge.show()
         return row
 
     def _build_search_empty_page(self) -> Gtk.Widget:
@@ -2329,9 +2300,6 @@ class SettingsDialog(Gtk.Dialog):
         visible = stack.get_visible_child_name()
         if visible != "advanced":
             self._flush_advanced_prompt_if_dirty()
-        if visible == "about" and not self._update_auto_checked:
-            self._update_auto_checked = True
-            self._start_update_check()
 
     def _open_web_url(self, url: str) -> None:
         """Open a trusted project URL in the user's default browser."""
@@ -2402,10 +2370,6 @@ class SettingsDialog(Gtk.Dialog):
             page.sidebar_row.set_sensitive(True)
             page.sidebar_row.show()
 
-        # Badge visibility follows _pending_update (cleared on failed About checks
-        # so a stale New badge cannot reappear when search is cleared).
-        self._set_about_update_badge(self._pending_update is not None)
-
         # Engine-driven visibility is authoritative; re-apply it in case a
         # control changed while the filter was active.
         self._update_engine_specific_ui()
@@ -2458,16 +2422,12 @@ class SettingsDialog(Gtk.Dialog):
                 extra.hide()
 
             if page_matches > 0:
-                if page.update_badge_label is not None:
-                    page.update_badge_label.hide()
                 page.match_count_label.set_text(str(page_matches))
                 page.match_count_label.show()
                 page.sidebar_row.set_sensitive(True)
                 if first_match_page is None:
                     first_match_page = page
             else:
-                if page.update_badge_label is not None:
-                    page.update_badge_label.hide()
                 page.match_count_label.hide()
                 page.sidebar_row.set_sensitive(False)
 
@@ -3388,6 +3348,70 @@ class SettingsDialog(Gtk.Dialog):
         engine = _engine_from_display(engine_text) if engine_text else "vosk"
         if engine == "remote_api":
             self._auto_apply_settings()
+
+    def _on_soniox_settings_changed(self, *_args):
+        """Persist Soniox real-time settings and auto-apply when active."""
+        if self._initializing or self._applying_settings:
+            return
+
+        api_key = self.soniox_api_key_entry.get_text().strip()
+        model = self.soniox_model_entry.get_text().strip() or "stt-rt-v6"
+        hints = self.soniox_language_hints_entry.get_text().strip()
+        diarize = bool(self.soniox_diarization_switch.get_active())
+        lang_id = bool(self.soniox_language_id_switch.get_active())
+        context = self.soniox_context_entry.get_text().strip()
+
+        self.config_manager.set("speech_recognition", "soniox_api_key", api_key)
+        self.config_manager.set("speech_recognition", "soniox_model", model)
+        self.config_manager.set("speech_recognition", "soniox_language_hints", hints)
+        self.config_manager.set("speech_recognition", "soniox_enable_diarization", diarize)
+        self.config_manager.set("speech_recognition", "soniox_enable_language_id", lang_id)
+        self.config_manager.set("speech_recognition", "soniox_context", context)
+        self.config_manager.save_settings()
+
+        if self._get_selected_engine() == "soniox":
+            self._auto_apply_settings()
+
+    def _on_test_soniox_connection(self, _widget):
+        """Test Soniox API key and real-time WebSocket connectivity."""
+        from ..speech_recognition.engines.soniox_engine import SonioxEngine, resolve_soniox_api_key
+
+        api_key = self.soniox_api_key_entry.get_text().strip()
+        if not resolve_soniox_api_key(api_key):
+            self.soniox_status_label.set_markup(
+                "<span foreground='#c01c28'>✗ Enter a Soniox API key or set SONIOX_API_KEY</span>"
+            )
+            return
+
+        model = self.soniox_model_entry.get_text().strip() or "stt-rt-v6"
+        hints = self.soniox_language_hints_entry.get_text().strip()
+        self.soniox_test_btn.set_sensitive(False)
+        self.soniox_test_btn.set_label("Testing...")
+        self.soniox_status_label.set_markup("<i>Connecting to Soniox…</i>")
+
+        def _worker():
+            engine = SonioxEngine(
+                api_key=api_key,
+                model=model,
+                language=self.language,
+                language_hints=hints,
+            )
+            ok, message = engine.test_connection(timeout=8.0)
+
+            def _update_ui():
+                self.soniox_test_btn.set_sensitive(True)
+                self.soniox_test_btn.set_label("Test Connection")
+                escaped = GLib.markup_escape_text(message)
+                color = "#26a269" if ok else "#c01c28"
+                symbol = "✓" if ok else "✗"
+                self.soniox_status_label.set_markup(
+                    f"<span foreground='{color}'>{symbol} {escaped}</span>"
+                )
+                return False
+
+            GLib.idle_add(_update_ui)
+
+        threading.Thread(target=_worker, name="soniox-test", daemon=True).start()
 
     def _on_test_remote_connection(self, widget):
         """Test remote server connection."""
@@ -4539,75 +4563,6 @@ class SettingsDialog(Gtk.Dialog):
         )
         self.about_tab.pack_start(talk_group, False, False, 0)
 
-        updates_group = PreferencesGroup(
-            title="Updates",
-            description="Stable for numbered releases. Nightly for dated development builds.",
-            keywords=("update", "version", "release", "upgrade", "appimage", "nightly", "channel"),
-        )
-
-        self.update_channel_combo = Gtk.ComboBoxText()
-        self.update_channel_combo.append("stable", "Stable")
-        self.update_channel_combo.append("nightly", "Nightly")
-        self.update_channel_combo.set_tooltip_text(
-            "Stable uses the latest numbered release. Nightly uses the newest nightly-YYYY-MM-DD build."
-        )
-        _prevent_scroll_on_hover(self.update_channel_combo)
-        saved_channel = normalize_channel(
-            self.config_manager.get_str("updates", "channel", DEFAULT_UPDATE_CHANNEL)
-        )
-        self.update_channel_combo.set_active_id(saved_channel)
-
-        self.check_updates_btn = Gtk.Button(label="Check")
-        self.check_updates_btn.get_style_context().add_class("suffix-button")
-        _style_action_button(self.check_updates_btn, width=80)
-        self.check_updates_btn.set_tooltip_text(
-            "Look up the latest release for this channel on GitHub"
-        )
-        self.check_updates_btn.connect("clicked", self._on_check_updates_clicked)
-
-        self.update_status_row = PreferenceRow(
-            title="Channel",
-            subtitle="Not checked yet",
-            widget=_combo_with_suffix(
-                self.update_channel_combo,
-                self.check_updates_btn,
-                combo_width=_CONTROL_WIDTH - 88,
-            ),
-            keywords=("channel", "stable", "nightly", "beta", "status", "check"),
-        )
-        updates_group.add_row(self.update_status_row)
-        self.about_tab.pack_start(updates_group, False, False, 0)
-
-        self.update_channel_combo.connect("changed", self._on_update_channel_changed)
-
-        self.release_notes_group = PreferencesGroup(
-            title="What's New",
-            keywords=("changelog", "what's new", "release notes", "latest", "download"),
-        )
-        self.open_release_btn = Gtk.Button(label="Open")
-        _style_action_button(self.open_release_btn)
-        self.open_release_btn.set_sensitive(False)
-        self.open_release_btn.set_tooltip_text(
-            "Open the release page in your browser for download links and install steps"
-        )
-        _set_accessible_name(
-            self.open_release_btn,
-            "Open the latest release page",
-        )
-        self.open_release_btn.connect("clicked", self._on_open_release_clicked)
-        self.release_notes_row = PreferenceRow(
-            title="Release notes",
-            subtitle="Notes appear here after a successful update check.",
-            widget=self.open_release_btn,
-            keywords=("notes", "changelog", "latest"),
-        )
-        self.latest_release_row = self.release_notes_row
-        if self.release_notes_row.subtitle_label is not None:
-            self.release_notes_row.subtitle_label.set_max_width_chars(72)
-        self.release_notes_group.add_row(self.release_notes_row)
-        self.about_tab.pack_start(self.release_notes_group, False, False, 0)
-        self.release_notes_group.hide()
-
         family_group = PreferencesGroup(
             title="Part of VocaHQ",
             description="Private dictation for Linux, Mac, Windows, and phone.",
@@ -4629,177 +4584,6 @@ class SettingsDialog(Gtk.Dialog):
         family_row.add(family_grid)
         family_group.add_row(family_row)
         self.about_tab.pack_start(family_group, False, False, 0)
-
-    def _set_about_update_badge(self, visible: bool) -> None:
-        """Show or hide the green New badge on the About sidebar row."""
-        about_page = next((page for page in self._pages if page.name == "about"), None)
-        if about_page is None or about_page.update_badge_label is None:
-            return
-        # Don't fight the search filter's match-count badges.
-        searching = bool(self.search_entry.get_text().strip())
-        if visible and not searching:
-            about_page.update_badge_label.show()
-        else:
-            about_page.update_badge_label.hide()
-
-    def _seed_pending_update_ui(self) -> None:
-        """Apply a tray-discovered update to the About page without another fetch."""
-        if self._pending_update is None:
-            return
-        # Avoid an immediate re-check flicker; user can still press Check.
-        self._update_auto_checked = True
-        self._apply_update_check_result(
-            self._pending_update,
-            channel=self._current_update_channel(),
-            generation=None,
-        )
-
-    def _current_update_channel(self) -> str:
-        """Return the selected update channel id."""
-        channel_id = self.update_channel_combo.get_active_id()
-        return normalize_channel(channel_id or DEFAULT_UPDATE_CHANNEL)
-
-    def _on_update_channel_changed(self, widget):
-        """Persist channel choice and refresh the update check."""
-        if self._initializing or self._applying_settings:
-            return
-        channel = self._current_update_channel()
-        self.config_manager.set("updates", "channel", channel)
-        self.config_manager.save_settings()
-        self._start_update_check()
-
-    def _on_check_updates_clicked(self, widget):
-        """Manual re-check from the About page."""
-        self._start_update_check()
-
-    def _on_open_release_clicked(self, widget):
-        """Open the latest or pending release page in the browser."""
-        self._open_web_url(self._about_release_url)
-
-    def _start_update_check(self):
-        """Kick off a background GitHub release lookup."""
-        channel = self._current_update_channel()
-        self._update_check_generation += 1
-        generation = self._update_check_generation
-        self.check_updates_btn.set_sensitive(False)
-        self.check_updates_btn.set_label("…")
-        self.update_status_row.set_subtitle(f"Checking GitHub ({channel})…")
-
-        # Invalidate any in-flight result; that worker will restart on completion.
-        if self._update_check_in_progress:
-            return
-
-        self._update_check_in_progress = True
-        threading.Thread(
-            target=self._update_check_worker,
-            args=(channel, generation),
-            daemon=True,
-        ).start()
-
-    def _update_check_worker(self, channel: str, generation: int):
-        """Worker thread: fetch latest release for ``channel`` and compare versions."""
-        release = fetch_latest_release(channel=channel)
-        GLib.idle_add(self._apply_update_check_result, release, channel, generation)
-
-    def _dialog_is_alive(self) -> bool:
-        """Return False when the settings dialog has been destroyed."""
-        try:
-            # During __init__ (before map) widgets exist but are not realized yet.
-            if self._initializing:
-                return True
-            return bool(self.get_realized())
-        except Exception:
-            return False
-
-    def _apply_update_check_result(
-        self,
-        release,
-        channel: Optional[str] = None,
-        generation: Optional[int] = None,
-    ):
-        """Update About-page UI from a release lookup result."""
-        if not self._dialog_is_alive():
-            return False
-
-        channel = normalize_channel(channel or self._current_update_channel())
-        current_channel = self._current_update_channel()
-        # Drop stale results after a channel switch (or a newer check request).
-        if generation is not None and generation != self._update_check_generation:
-            self._update_check_in_progress = False
-            self._start_update_check()
-            return False
-        if channel != current_channel:
-            self._update_check_in_progress = False
-            self._start_update_check()
-            return False
-
-        self._update_check_in_progress = False
-        self.check_updates_btn.set_sensitive(True)
-        self.check_updates_btn.set_label("Check")
-
-        if release is None:
-            self._about_release_url = __url__
-            missing = "nightly build" if channel == "nightly" else "stable release"
-            self.update_status_row.set_subtitle(
-                f"Could not find a {missing}. Check your connection, or try again later."
-            )
-            self.latest_release_row.set_title("Release notes")
-            self.latest_release_row.set_subtitle("Unavailable")
-            self.open_release_btn.set_sensitive(True)
-            self.open_release_btn.set_tooltip_text("Open the Vocalinux project page")
-            self.open_release_btn.get_style_context().remove_class("suggested-action")
-            self.release_notes_group.hide()
-            # Clear dialog pending state so search restore cannot revive the New
-            # badge while About still shows the failed-lookup message. Do not
-            # call update_status_callback — tray state stays as-is (same as
-            # UpdateMonitor on a failed lookup).
-            self._pending_update = None
-            self._set_about_update_badge(False)
-            return False
-
-        self._about_release_url = (
-            release.html_url if is_trusted_release_url(release.html_url) else __url__
-        )
-        update_available = is_update_available(__version__, release, channel)
-        release_label = release.tag_name
-        if release.published_at:
-            release_label = f"{release.tag_name} · {release.published_at[:10]}"
-        if channel == "nightly" and release.prerelease:
-            release_label = f"{release_label} (nightly)"
-
-        if update_available:
-            self._pending_update = release
-            self.update_status_row.set_subtitle(
-                f"Update available on {channel} (running {__version__})"
-            )
-            self.open_release_btn.get_style_context().add_class("suggested-action")
-            self._set_about_update_badge(True)
-        else:
-            self._pending_update = None
-            self.update_status_row.set_subtitle(f"Up to date on {channel}")
-            self.open_release_btn.get_style_context().remove_class("suggested-action")
-            self._set_about_update_badge(False)
-
-        # Keep the tray menu in sync with an About-page check (no extra notification).
-        if self.update_status_callback is not None:
-            try:
-                self.update_status_callback(update_available, release if update_available else None)
-            except Exception:
-                logger.error("Update status callback failed", exc_info=True)
-
-        self.open_release_btn.set_sensitive(True)
-        self.open_release_btn.set_tooltip_text(
-            "Open the release page in your browser for download links and install steps"
-        )
-
-        notes = format_release_notes(release.body)
-        # Keep the card readable; full notes remain on the release page.
-        if len(notes) > 900:
-            notes = notes[:900].rstrip() + "…"
-        self.latest_release_row.set_title(release_label)
-        self.release_notes_row.set_subtitle(notes)
-        self.release_notes_group.show()
-        return False
 
     def _gpu_acceleration_subtitle(self) -> str:
         """Describe whether the bundled pywhispercpp can use the GPU picker."""
@@ -4952,6 +4736,161 @@ class SettingsDialog(Gtk.Dialog):
 
         self.remote_server_group.hide()
         self.remote_status_label.hide()
+
+    def _build_soniox_section(self):
+        """Build the Soniox real-time streaming configuration section."""
+        self.soniox_group = PreferencesGroup(
+            title="Soniox Real-time",
+            description=(
+                "Low-latency cloud speech-to-text over WebSocket "
+                "(wss://stt-rt.soniox.com/transcribe-websocket). "
+                "Supports live subtitles and speaker diarization."
+            ),
+            keywords=("soniox", "realtime", "streaming", "websocket", "api", "key", "diarization"),
+        )
+
+        # API key (with SONIOX_API_KEY env fallback)
+        self.soniox_api_key_entry = Gtk.Entry()
+        self.soniox_api_key_entry.set_placeholder_text("Uses SONIOX_API_KEY env if blank")
+        self.soniox_api_key_entry.set_visibility(False)
+        self.soniox_api_key_entry.set_tooltip_text(
+            "Soniox API key sent via Authorization: Bearer header. "
+            "Leave empty to fall back to the SONIOX_API_KEY environment variable."
+        )
+        self.soniox_api_key_entry.set_size_request(_CONTROL_WIDTH, -1)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="API Key",
+                subtitle="Or set SONIOX_API_KEY in your environment",
+                widget=self.soniox_api_key_entry,
+                keywords=("soniox", "api", "key", "token"),
+            )
+        )
+
+        # Model ID
+        self.soniox_model_entry = Gtk.Entry()
+        self.soniox_model_entry.set_placeholder_text("stt-rt-v6")
+        self.soniox_model_entry.set_tooltip_text(
+            "Soniox real-time model ID (e.g. stt-rt-v6, stt-rt-v5, stt-rt-preview)"
+        )
+        self.soniox_model_entry.set_size_request(_CONTROL_WIDTH, -1)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="Model",
+                subtitle="Real-time streaming model (default: stt-rt-v6)",
+                widget=self.soniox_model_entry,
+                keywords=("soniox", "model", "stt-rt-v6"),
+            )
+        )
+
+        # Optional language hints
+        self.soniox_language_hints_entry = Gtk.Entry()
+        self.soniox_language_hints_entry.set_placeholder_text("Auto from Language (e.g. de,en)")
+        self.soniox_language_hints_entry.set_tooltip_text(
+            "Comma-separated ISO language codes to bias recognition (e.g. de,en). "
+            "Leave blank to derive from the selected Language."
+        )
+        self.soniox_language_hints_entry.set_size_request(_CONTROL_WIDTH, -1)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="Language hints",
+                subtitle="Optional comma-separated codes (e.g. de,en)",
+                widget=self.soniox_language_hints_entry,
+                keywords=("soniox", "language", "hints"),
+            )
+        )
+
+        # Speaker diarization
+        self.soniox_diarization_switch = Gtk.Switch()
+        self.soniox_diarization_switch.set_valign(Gtk.Align.CENTER)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="Speaker diarization",
+                subtitle="Label distinct speakers in live subtitle mode",
+                widget=self.soniox_diarization_switch,
+                keywords=("soniox", "speaker", "diarization", "labels"),
+            )
+        )
+
+        # Language identification
+        self.soniox_language_id_switch = Gtk.Switch()
+        self.soniox_language_id_switch.set_valign(Gtk.Align.CENTER)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="Language identification",
+                subtitle="Automatically detect spoken language switches",
+                widget=self.soniox_language_id_switch,
+                keywords=("soniox", "language", "identification", "detect"),
+            )
+        )
+
+        # Optional context / custom terms
+        self.soniox_context_entry = Gtk.Entry()
+        self.soniox_context_entry.set_placeholder_text("Vocalinux, NixOS, Kubernetes")
+        self.soniox_context_entry.set_tooltip_text(
+            "Comma-separated custom terms/names (sent as context.terms) "
+            "or a short context sentence (sent as context.text)."
+        )
+        self.soniox_context_entry.set_size_request(_CONTROL_WIDTH, -1)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="Custom terms / context",
+                subtitle="Optional names or jargon (comma-separated)",
+                widget=self.soniox_context_entry,
+                keywords=("soniox", "context", "terms", "vocabulary", "jargon"),
+            )
+        )
+
+        # Connection test
+        self.soniox_test_btn = Gtk.Button(label="Test Connection")
+        self.soniox_test_btn.set_tooltip_text("Verify Soniox API key and WebSocket connection")
+        self.soniox_test_btn.connect("clicked", self._on_test_soniox_connection)
+        self.soniox_group.add_row(
+            PreferenceRow(
+                title="Connection Test",
+                subtitle="Verify API key and WebSocket access",
+                widget=self.soniox_test_btn,
+            )
+        )
+
+        self.advanced_box.pack_start(self.soniox_group, False, False, 0)
+
+        self.soniox_status_label = Gtk.Label(label="", use_markup=True, xalign=0)
+        self.soniox_status_label.set_margin_start(16)
+        self.soniox_status_label.set_margin_top(4)
+        self.soniox_status_label.get_style_context().add_class("status-info")
+        self.advanced_box.pack_start(self.soniox_status_label, False, False, 0)
+
+        # Load saved values
+        self.soniox_api_key_entry.set_text(
+            self.config_manager.get("speech_recognition", "soniox_api_key", "") or ""
+        )
+        self.soniox_model_entry.set_text(
+            self.config_manager.get("speech_recognition", "soniox_model", "stt-rt-v6")
+            or "stt-rt-v6"
+        )
+        self.soniox_language_hints_entry.set_text(
+            self.config_manager.get("speech_recognition", "soniox_language_hints", "") or ""
+        )
+        self.soniox_diarization_switch.set_active(
+            bool(self.config_manager.get("speech_recognition", "soniox_enable_diarization", True))
+        )
+        self.soniox_language_id_switch.set_active(
+            bool(self.config_manager.get("speech_recognition", "soniox_enable_language_id", True))
+        )
+        self.soniox_context_entry.set_text(
+            self.config_manager.get("speech_recognition", "soniox_context", "") or ""
+        )
+
+        self.soniox_api_key_entry.connect("changed", self._on_soniox_settings_changed)
+        self.soniox_model_entry.connect("changed", self._on_soniox_settings_changed)
+        self.soniox_language_hints_entry.connect("changed", self._on_soniox_settings_changed)
+        self.soniox_diarization_switch.connect("notify::active", self._on_soniox_settings_changed)
+        self.soniox_language_id_switch.connect("notify::active", self._on_soniox_settings_changed)
+        self.soniox_context_entry.connect("changed", self._on_soniox_settings_changed)
+
+        self.soniox_group.hide()
+        self.soniox_status_label.hide()
 
     def _on_power_user_toggled(self, widget, state):
         """Handle the power-user opt-in toggle."""
@@ -5406,9 +5345,9 @@ class SettingsDialog(Gtk.Dialog):
             engine = _engine_from_display(engine_text)
             logger.info(f"Populating model options for engine: {engine}")
 
-            # Remote API does not need model options
-            if engine == "remote_api":
-                logger.info("Remote API engine selected, no model options needed")
+            # Remote API and Soniox do not need local model options
+            if engine in ("remote_api", "soniox"):
+                logger.info(f"{engine} engine selected, no local model options needed")
                 return
 
             saved_model_for_engine = self.config_manager.get_model_size_for_engine(engine)
@@ -5680,7 +5619,7 @@ class SettingsDialog(Gtk.Dialog):
         if not hasattr(self, "unused_models_group") or self.unused_island is None:
             return
 
-        if self._get_selected_engine() == "remote_api":
+        if self._get_selected_engine() in ("remote_api", "soniox"):
             self.unused_island.hide()
             return
 
@@ -5952,6 +5891,11 @@ class SettingsDialog(Gtk.Dialog):
             # Applying now would only fail validation; _on_remote_api_settings_changed
             # applies once the server URL is filled in.
             return
+        if engine == "soniox":
+            from ..speech_recognition.engines.soniox_engine import resolve_soniox_api_key
+
+            if not resolve_soniox_api_key(self.soniox_api_key_entry.get_text().strip()):
+                return
         self._auto_apply_settings()
 
     def _update_voice_commands_for_engine(self):
@@ -6041,7 +5985,14 @@ class SettingsDialog(Gtk.Dialog):
                     continue
                 is_downloaded = _is_vosk_model_downloaded("small", lang_code)
                 display_text += " ✓" if is_downloaded else " ↓"
-            elif engine in ["whisper", "whisper_cpp", "parakeet", "faster_whisper", "remote_api"]:
+            elif engine in [
+                "whisper",
+                "whisper_cpp",
+                "parakeet",
+                "faster_whisper",
+                "remote_api",
+                "soniox",
+            ]:
                 # An English-only model must not hide other languages: picking
                 # Polish (or auto) retargets to the multilingual sibling.
                 if lang_code == "auto":
@@ -6379,23 +6330,35 @@ class SettingsDialog(Gtk.Dialog):
         engine_text = self.engine_combo.get_active_text()
         engine = _engine_from_display(engine_text) if engine_text else "vosk"
         is_remote = engine == "remote_api"
+        is_soniox = engine == "soniox"
 
-        if is_remote:
+        if is_remote or is_soniox:
             self.model_row.hide()
             self.model_variant_row.hide()
             if self.unused_island is not None:
                 self.unused_island.hide()
             self.model_info_card.hide()
-            self.remote_server_group.show_all()
-            self.remote_status_label.show()
         else:
             self.model_row.show_all()
             if engine == "whisper_cpp":
                 self.model_variant_row.show_all()
             else:
                 self.model_variant_row.hide()
+
+        if is_remote:
+            self.remote_server_group.show_all()
+            self.remote_status_label.show()
+        else:
             self.remote_server_group.hide()
             self.remote_status_label.hide()
+
+        if hasattr(self, "soniox_group"):
+            if is_soniox:
+                self.soniox_group.show_all()
+                self.soniox_status_label.show()
+            else:
+                self.soniox_group.hide()
+                self.soniox_status_label.hide()
 
         self._update_simple_visibility()
 
@@ -6852,6 +6815,18 @@ class SettingsDialog(Gtk.Dialog):
             settings["remote_api_model"] = (
                 self.remote_api_model_entry.get_text().strip() or "whisper-1"
             )
+
+        if engine == "soniox":
+            settings["soniox_api_key"] = self.soniox_api_key_entry.get_text().strip()
+            settings["soniox_model"] = self.soniox_model_entry.get_text().strip() or "stt-rt-v6"
+            settings["soniox_language_hints"] = self.soniox_language_hints_entry.get_text().strip()
+            settings["soniox_enable_diarization"] = bool(
+                self.soniox_diarization_switch.get_active()
+            )
+            settings["soniox_enable_language_id"] = bool(
+                self.soniox_language_id_switch.get_active()
+            )
+            settings["soniox_context"] = self.soniox_context_entry.get_text().strip()
 
         return settings
 
