@@ -415,3 +415,60 @@ def test_overlay_stopping_label_distinguishes_ephemeral_from_saving():
     assert "… STOPPING" in body
     assert "… SAVING" in body
     assert "recording_screen or saving" in body
+
+
+def test_filter_export_and_save_transcript(tmp_path):
+    from vocalinux.recording.subtitle_session import (
+        build_export_cues,
+        filter_cues,
+        save_transcript_to_path,
+    )
+
+    cues = [
+        SubtitleCue(index=1, start_ms=1_000, end_ms=5_000, text="Opening remark", speaker="1"),
+        SubtitleCue(index=2, start_ms=70_000, end_ms=75_000, text="Minute one update", speaker="2"),
+        SubtitleCue(index=3, start_ms=125_000, end_ms=130_000, text="Latest hello", speaker="1"),
+    ]
+
+    assert len(filter_cues(cues, window_seconds=None)) == 3
+    last_min = filter_cues(cues, window_seconds=60, now_ms=130_000)
+    assert [c.index for c in last_min] == [2, 3]
+    last_30s = filter_cues(cues, window_seconds=30, now_ms=130_000)
+    assert [c.index for c in last_30s] == [3]
+    matched_text = filter_cues(cues, search_query="OPENING")
+    assert [c.index for c in matched_text] == [1]
+    matched_speaker = filter_cues(cues, search_query="speaker 2")
+    assert [c.index for c in matched_speaker] == [2]
+
+    exported = build_export_cues(
+        cues, active_final="Unfinished thought", active_speaker="2", elapsed_ms=135_000
+    )
+    assert len(exported) == 4
+    assert exported[-1].text == "Unfinished thought"
+    assert exported[-1].speaker == "2"
+
+    txt_out = save_transcript_to_path(str(tmp_path / "t.txt"), exported)
+    srt_out = save_transcript_to_path(str(tmp_path / "t.srt"), exported)
+    vtt_out = save_transcript_to_path(str(tmp_path / "t.vtt"), exported)
+
+    assert "Opening remark" in open(txt_out, encoding="utf-8").read()
+    assert "Unfinished thought" in open(txt_out, encoding="utf-8").read()
+    assert "00:02:05,000 --> 00:02:10,000" in open(srt_out, encoding="utf-8").read()
+    assert open(vtt_out, encoding="utf-8").read().startswith("WEBVTT")
+
+
+def test_transcript_panel_is_toggleable_detachable_and_savable():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1] / "src" / "vocalinux" / "ui" / "subtitle_overlay.py"
+    ).read_text(encoding="utf-8")
+    assert "class TranscriptPanel" in source
+    assert "TRANSCRIPT_WINDOWS" in source
+    assert '"Last 1 min"' in source
+    assert '"Detach"' in source
+    assert '"Dock"' in source
+    assert '"Save…"' in source
+    assert '"live_tail_start"' in source
+    assert "self.set_accept_focus(True)" in source
+    assert "self._overlay.destroy_all()" in source

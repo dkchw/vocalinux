@@ -16,6 +16,7 @@ import logging
 import os
 import subprocess
 import threading
+from datetime import datetime
 from typing import Any, Callable, Optional
 
 import gi
@@ -29,8 +30,11 @@ from ..recording.subtitle_session import (
     SessionResult,
     SubtitleCue,
     SubtitleRecordingSession,
+    build_export_cues,
     detect_screen_recorder_backend,
+    filter_cues,
     format_timestamp_txt,
+    save_transcript_to_path,
 )
 from ..speech_recognition.engines.soniox_engine import resolve_soniox_api_key
 from ..utils.host_process import host_env
@@ -103,8 +107,373 @@ def build_subtitle_markup(
     return "\n".join(parts)
 
 
+TRANSCRIPT_WINDOWS: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("60", "Last 1 min"),
+    ("300", "Last 5 min"),
+    ("900", "Last 15 min"),
+    ("1800", "Last 30 min"),
+)
+
+
+def _default_transcript_dir() -> str:
+    docs = os.path.join(os.path.expanduser("~"), "Documents")
+    return docs if os.path.isdir(docs) else os.path.expanduser("~")
+
+
+def _prompt_save_transcript(
+    parent: Optional[Gtk.Window],
+    cues: list[SubtitleCue],
+    *,
+    include_speakers: bool = True,
+) -> Optional[str]:
+    """Open a Save dialog and write the entire transcript (``.txt``, ``.srt``, or ``.vtt``)."""
+    dialog = Gtk.FileChooserDialog(
+        title="Save Transcript",
+        parent=parent,
+        action=Gtk.FileChooserAction.SAVE,
+    )
+    dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("_Save", Gtk.ResponseType.ACCEPT)
+    dialog.set_do_overwrite_confirmation(True)
+    dialog.set_current_folder(_default_transcript_dir())
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dialog.set_current_name(f"vocalinux_transcript_{stamp}.txt")
+
+    for title, pattern in (
+        ("Plain text (*.txt)", "*.txt"),
+        ("SubRip subtitles (*.srt)", "*.srt"),
+        ("WebVTT subtitles (*.vtt)", "*.vtt"),
+    ):
+        flt = Gtk.FileFilter()
+        flt.set_name(title)
+        flt.add_pattern(pattern)
+        dialog.add_filter(flt)
+
+    chosen_path: Optional[str] = None
+    try:
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            path = dialog.get_filename()
+            if path:
+                root, ext = os.path.splitext(path)
+                if ext.lower() not in (".txt", ".srt", ".vtt"):
+                    active_filter = dialog.get_filter()
+                    fname = active_filter.get_name() if active_filter else ""
+                    if "srt" in fname.lower():
+                        path = f"{path}.srt"
+                    elif "vtt" in fname.lower():
+                        path = f"{path}.vtt"
+                    else:
+                        path = f"{path}.txt"
+                chosen_path = save_transcript_to_path(path, cues, include_speakers=include_speakers)
+    finally:
+        dialog.destroy()
+    return chosen_path
+
+
+class TranscriptPanel(Gtk.Box):
+    """Reusable live transcript history panel that can be docked or detached."""
+
+    def __init__(
+        self,
+        *,
+        on_toggle_detach: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.set_border_width(8)
+        self._on_toggle_detach = on_toggle_detach
+        self._detached = False
+
+        self._all_cues: list[SubtitleCue] = []
+        self._active_final = ""
+        self._active_interim = ""
+        self._active_speaker: Optional[str] = None
+        self._elapsed_ms = 0
+        self._show_speaker_labels = True
+
+        self._rendered_cue_count = 0
+        self._rendered_window_id = "all"
+        self._rendered_query = ""
+        self._rendered_speakers = True
+
+        # Header row: title + time-range filter + Detach/Dock button
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title = Gtk.Label(xalign=0)
+        title.set_markup("<b>Transcript</b>")
+        header.pack_start(title, True, True, 0)
+
+        self.window_combo = Gtk.ComboBoxText()
+        self.window_combo.set_tooltip_text("Filter visible transcript history by time range")
+        for win_id, label in TRANSCRIPT_WINDOWS:
+            self.window_combo.append(win_id, label)
+        self.window_combo.set_active_id("all")
+        self.window_combo.connect("changed", lambda *_a: self._rebuild_buffer())
+        header.pack_start(self.window_combo, False, False, 0)
+
+        self.detach_btn = Gtk.Button(label="Detach")
+        self.detach_btn.set_tooltip_text("Move transcript panel into its own window")
+        self.detach_btn.connect(
+            "clicked", lambda *_a: self._on_toggle_detach and self._on_toggle_detach()
+        )
+        header.pack_start(self.detach_btn, False, False, 0)
+        self.pack_start(header, False, False, 0)
+
+        # Filter row: search box + auto-scroll toggle
+        filter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Search transcript…")
+        self.search_entry.connect("search-changed", lambda *_a: self._rebuild_buffer())
+        filter_row.pack_start(self.search_entry, True, True, 0)
+
+        self.autoscroll_check = Gtk.CheckButton(label="Auto-scroll")
+        self.autoscroll_check.set_active(True)
+        filter_row.pack_start(self.autoscroll_check, False, False, 0)
+        self.pack_start(filter_row, False, False, 0)
+
+        # Selectable scrollable transcript view
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_shadow_type(Gtk.ShadowType.IN)
+        self.scroll.set_min_content_width(320)
+        self.scroll.set_min_content_height(180)
+
+        self.text_view = Gtk.TextView()
+        self.text_view.set_editable(False)
+        self.text_view.set_cursor_visible(True)
+        self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.text_view.set_left_margin(8)
+        self.text_view.set_right_margin(8)
+        self.text_view.set_top_margin(6)
+        self.text_view.set_bottom_margin(6)
+        self.text_view.override_background_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.09, 0.11, 0.14, 0.96)
+        )
+        self.text_view.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.95, 0.96, 0.98, 1.0))
+
+        self.buffer = self.text_view.get_buffer()
+        self.buffer.create_tag("timestamp", foreground="#94a3b8")
+        self.buffer.create_tag("speaker", foreground="#7cc4ff", weight=Pango.Weight.BOLD)
+        self.buffer.create_tag("interim", foreground="#cbd5e1", style=Pango.Style.ITALIC)
+        self._live_mark = self.buffer.create_mark(
+            "live_tail_start", self.buffer.get_end_iter(), True
+        )
+
+        self.scroll.add(self.text_view)
+        self.pack_start(self.scroll, True, True, 0)
+
+        # Footer actions: Copy, Save…, inline status
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.copy_btn = Gtk.Button(label="Copy")
+        self.copy_btn.set_tooltip_text("Copy selected text (or entire visible transcript)")
+        self.copy_btn.connect("clicked", self._on_copy_clicked)
+        footer.pack_start(self.copy_btn, False, False, 0)
+
+        self.save_btn = Gtk.Button(label="Save…")
+        self.save_btn.set_tooltip_text("Save the entire session transcript as .txt, .srt, or .vtt")
+        self.save_btn.connect("clicked", self._on_save_clicked)
+        footer.pack_start(self.save_btn, False, False, 0)
+
+        self.status_label = Gtk.Label(xalign=1)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.START)
+        footer.pack_start(self.status_label, True, True, 0)
+        self.pack_start(footer, False, False, 0)
+
+    def set_detached(self, detached: bool) -> None:
+        """Update button label/tooltip to match docked vs. detached window state."""
+        self._detached = detached
+        if detached:
+            self.detach_btn.set_label("Dock")
+            self.detach_btn.set_tooltip_text("Dock transcript back into subtitle overlay")
+        else:
+            self.detach_btn.set_label("Detach")
+            self.detach_btn.set_tooltip_text("Move transcript panel into its own window")
+
+    def reset(self) -> None:
+        """Clear stored cues and reset display for a new session."""
+        self._all_cues = []
+        self._active_final = ""
+        self._active_interim = ""
+        self._active_speaker = None
+        self._elapsed_ms = 0
+        self._rendered_cue_count = 0
+        self.status_label.set_text("")
+        self.buffer.set_text("")
+        self.buffer.move_mark(self._live_mark, self.buffer.get_end_iter())
+
+    def get_export_cues(self) -> list[SubtitleCue]:
+        """Return all cues from the beginning of the session plus any open finalized text."""
+        return build_export_cues(
+            self._all_cues,
+            self._active_final,
+            self._active_speaker,
+            self._elapsed_ms,
+        )
+
+    def has_content(self) -> bool:
+        """Return True if any transcript text has been recorded in this session."""
+        return bool(self._all_cues or self._active_final.strip() or self._active_interim.strip())
+
+    def _window_seconds(self) -> Optional[int]:
+        win_id = self.window_combo.get_active_id() or "all"
+        if win_id == "all":
+            return None
+        try:
+            return int(win_id)
+        except ValueError:
+            return None
+
+    def _insert_cue_line(self, cue: SubtitleCue) -> None:
+        end_iter = self.buffer.get_end_iter()
+        stamp = f"[{format_timestamp_txt(cue.start_ms)}] "
+        self.buffer.insert_with_tags_by_name(end_iter, stamp, "timestamp")
+        if self._show_speaker_labels and cue.speaker:
+            label = (
+                cue.speaker
+                if cue.speaker.lower().startswith("speaker")
+                else f"Speaker {cue.speaker}"
+            )
+            self.buffer.insert_with_tags_by_name(end_iter, f"[{label}] ", "speaker")
+        self.buffer.insert(end_iter, f"{cue.text.strip()}\n")
+
+    def _replace_live_tail(self) -> None:
+        live_iter = self.buffer.get_iter_at_mark(self._live_mark)
+        end_iter = self.buffer.get_end_iter()
+        self.buffer.delete(live_iter, end_iter)
+
+        end_iter = self.buffer.get_end_iter()
+        has_final = bool(self._active_final.strip())
+        has_interim = bool(self._active_interim.strip())
+        if not has_final and not has_interim:
+            return
+
+        self.buffer.insert_with_tags_by_name(end_iter, "[LIVE] ", "timestamp")
+        if self._show_speaker_labels and self._active_speaker:
+            label = (
+                self._active_speaker
+                if self._active_speaker.lower().startswith("speaker")
+                else f"Speaker {self._active_speaker}"
+            )
+            self.buffer.insert_with_tags_by_name(end_iter, f"[{label}] ", "speaker")
+        if has_final:
+            self.buffer.insert(end_iter, self._active_final.strip())
+        if has_interim:
+            sep = " " if has_final else ""
+            self.buffer.insert_with_tags_by_name(
+                end_iter, f"{sep}{self._active_interim.strip()}", "interim"
+            )
+
+    def _maybe_autoscroll(self) -> None:
+        if not self.autoscroll_check.get_active() or self.buffer.get_has_selection():
+            return
+        end_iter = self.buffer.get_end_iter()
+        mark = self.buffer.create_mark(None, end_iter, False)
+        self.text_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+        self.buffer.delete_mark(mark)
+
+    def _rebuild_buffer(self) -> None:
+        win_id = self.window_combo.get_active_id() or "all"
+        query = self.search_entry.get_text().strip()
+        visible = filter_cues(
+            self._all_cues,
+            window_seconds=self._window_seconds(),
+            now_ms=self._elapsed_ms or None,
+            search_query=query,
+        )
+        self.buffer.set_text("")
+        for cue in visible:
+            self._insert_cue_line(cue)
+        self.buffer.move_mark(self._live_mark, self.buffer.get_end_iter())
+        if not query:
+            self._replace_live_tail()
+        self._rendered_cue_count = len(self._all_cues)
+        self._rendered_window_id = win_id
+        self._rendered_query = query
+        self._rendered_speakers = self._show_speaker_labels
+        self._maybe_autoscroll()
+
+    def update_data(
+        self,
+        cues: list[SubtitleCue],
+        active_final: str,
+        active_interim: str,
+        active_speaker: Optional[str],
+        *,
+        elapsed_ms: int = 0,
+        show_speaker_labels: bool = True,
+    ) -> None:
+        """Incrementally update live transcript without clobbering active text selection."""
+        self._all_cues = list(cues)
+        self._active_final = active_final
+        self._active_interim = active_interim
+        self._active_speaker = active_speaker
+        if elapsed_ms > 0:
+            self._elapsed_ms = elapsed_ms
+        elif cues:
+            self._elapsed_ms = max(self._elapsed_ms, max(c.end_ms for c in cues))
+        self._show_speaker_labels = bool(show_speaker_labels)
+
+        win_id = self.window_combo.get_active_id() or "all"
+        query = self.search_entry.get_text().strip()
+
+        # When filtering by time window and the user is NOT selecting text, refresh
+        # so expired lines roll off cleanly. Never wipe an active selection.
+        needs_rebuild = (
+            win_id != self._rendered_window_id
+            or query != self._rendered_query
+            or self._show_speaker_labels != self._rendered_speakers
+            or len(self._all_cues) < self._rendered_cue_count
+            or (win_id != "all" and not self.buffer.get_has_selection())
+        )
+        if needs_rebuild:
+            self._rebuild_buffer()
+            return
+
+        # Incremental append path: only touch live tail and new cues.
+        new_cues = self._all_cues[self._rendered_cue_count :]
+        if new_cues:
+            live_iter = self.buffer.get_iter_at_mark(self._live_mark)
+            self.buffer.delete(live_iter, self.buffer.get_end_iter())
+            for cue in new_cues:
+                if not query or filter_cues([cue], search_query=query):
+                    self._insert_cue_line(cue)
+            self.buffer.move_mark(self._live_mark, self.buffer.get_end_iter())
+            self._rendered_cue_count = len(self._all_cues)
+
+        if not query:
+            self._replace_live_tail()
+        self._maybe_autoscroll()
+
+    def _on_copy_clicked(self, _btn: Gtk.Button) -> None:
+        if self.buffer.get_has_selection():
+            start, end = self.buffer.get_selection_bounds()
+        else:
+            start, end = self.buffer.get_start_iter(), self.buffer.get_end_iter()
+        text = self.buffer.get_text(start, end, False)
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+        self.status_label.set_text("Copied" if text else "")
+
+    def _on_save_clicked(self, _btn: Gtk.Button) -> None:
+        export_cues = self.get_export_cues()
+        if not export_cues:
+            self.status_label.set_text("Nothing to save yet")
+            return
+        toplevel = self.get_toplevel()
+        parent = toplevel if isinstance(toplevel, Gtk.Window) else None
+        try:
+            saved_path = _prompt_save_transcript(
+                parent, export_cues, include_speakers=self._show_speaker_labels
+            )
+            if saved_path:
+                self.status_label.set_text(f"Saved {os.path.basename(saved_path)}")
+        except OSError as exc:
+            logger.error("Failed to save transcript: %s", exc)
+            self.status_label.set_text(f"Save failed: {exc}")
+
+
 class SubtitleOverlay(Gtk.Window):
-    """Draggable, translucent, always-on-top live subtitle overlay bar."""
+    """Draggable, translucent, always-on-top live subtitle overlay bar with side panel."""
 
     def __init__(
         self,
@@ -137,9 +506,11 @@ class SubtitleOverlay(Gtk.Window):
         self._on_stop = on_stop
         self._on_open_studio = on_open_studio
         self._syncing_source = False
-        self._drag_active = False
-        self._drag_start_x = 0
-        self._drag_start_y = 0
+        self._syncing_panel_toggle = False
+        self._panel_detached = False
+        self._detached_window: Optional[Gtk.Window] = None
+        self._elapsed_ms = 0
+        self._compact_width = 760
 
         screen = self.get_screen()
         visual = screen.get_rgba_visual() if screen is not None else None
@@ -147,19 +518,23 @@ class SubtitleOverlay(Gtk.Window):
             self.set_visual(visual)
 
         self.connect("draw", self._on_draw_background)
-        self.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-        )
-        self.connect("button-press-event", self._on_button_press)
+
+        root_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        root_hbox.set_margin_top(8)
+        root_hbox.set_margin_bottom(10)
+        root_hbox.set_margin_start(14)
+        root_hbox.set_margin_end(14)
+        self.add(root_hbox)
+
+        # Left side: draggable caption bar
+        drag_box = Gtk.EventBox()
+        drag_box.set_visible_window(False)
+        drag_box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        drag_box.connect("button-press-event", self._on_button_press)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        outer.set_margin_top(8)
-        outer.set_margin_bottom(10)
-        outer.set_margin_start(14)
-        outer.set_margin_end(14)
-        self.add(outer)
+        drag_box.add(outer)
+        root_hbox.pack_start(drag_box, True, True, 0)
 
         # Compact live control strip
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -180,13 +555,21 @@ class SubtitleOverlay(Gtk.Window):
 
         self.source_combo = Gtk.ComboBoxText()
         self.source_combo.set_tooltip_text("Switch audio source live")
-        self.source_combo.set_size_request(220, -1)
+        self.source_combo.set_size_request(200, -1)
         for cell in self.source_combo.get_cells():
             cell.set_property("ellipsize", Pango.EllipsizeMode.END)
-            cell.set_property("width-chars", 20)
-            cell.set_property("max-width-chars", 24)
+            cell.set_property("width-chars", 18)
+            cell.set_property("max-width-chars", 22)
         self.source_combo.connect("changed", self._on_source_combo_changed)
         bar.pack_start(self.source_combo, True, True, 0)
+
+        self.transcript_toggle = Gtk.ToggleButton(label="Transcript")
+        self.transcript_toggle.set_relief(Gtk.ReliefStyle.NONE)
+        self.transcript_toggle.set_tooltip_text(
+            "Show/hide transcript history side panel (detachable & savable)"
+        )
+        self.transcript_toggle.connect("toggled", self._on_transcript_toggled)
+        bar.pack_start(self.transcript_toggle, False, False, 0)
 
         self.pause_btn = Gtk.Button(label="Pause")
         self.pause_btn.set_relief(Gtk.ReliefStyle.NONE)
@@ -221,6 +604,16 @@ class SubtitleOverlay(Gtk.Window):
             "<span foreground='#9ca3af' style='italic'>Waiting for speech…</span>"
         )
         outer.pack_start(self.caption_label, True, True, 0)
+
+        # Right side: collapsible transcript history side panel (hidden by default)
+        self._side_panel_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._side_panel_slot.set_size_request(380, 280)
+        self._side_panel_slot.set_no_show_all(True)
+        self._side_panel_slot.hide()
+
+        self._transcript_panel = TranscriptPanel(on_toggle_detach=self._toggle_detach_panel)
+        self._side_panel_slot.pack_start(self._transcript_panel, True, True, 0)
+        root_hbox.pack_start(self._side_panel_slot, False, False, 0)
 
         self._reposition_bottom_center()
 
@@ -262,6 +655,7 @@ class SubtitleOverlay(Gtk.Window):
             return
         geom = monitor.get_geometry()
         width = min(820, max(480, geom.width - 120))
+        self._compact_width = width
         self.set_default_size(width, 112)
         x = geom.x + (geom.width - width) // 2
         y = geom.y + geom.height - 170
@@ -341,7 +735,140 @@ class SubtitleOverlay(Gtk.Window):
         else:
             self.status_label.set_markup("<span foreground='#9ca3af' weight='bold'>○ IDLE</span>")
 
+    @property
+    def is_transcript_detached(self) -> bool:
+        """Return True when the transcript panel is open in its own detached window."""
+        return self._panel_detached and self._detached_window is not None
+
+    def reset_transcript_panel(self) -> None:
+        """Clear transcript history when starting a fresh session."""
+        self._elapsed_ms = 0
+        self._transcript_panel.reset()
+
+    def open_detached_transcript_window(self) -> None:
+        """Pop the transcript history panel out into a standalone window."""
+        if not self._panel_detached:
+            self._detach_transcript_panel()
+        elif self._detached_window is not None:
+            self._detached_window.show_all()
+            self._detached_window.present()
+        self._syncing_panel_toggle = True
+        try:
+            self.transcript_toggle.set_active(True)
+        finally:
+            self._syncing_panel_toggle = False
+
+    def _on_transcript_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._syncing_panel_toggle:
+            return
+        active = button.get_active()
+        if self._panel_detached and self._detached_window is not None:
+            if active:
+                self._detached_window.show_all()
+                self._detached_window.present()
+            else:
+                self._detached_window.hide()
+            return
+        if active:
+            self._side_panel_slot.set_no_show_all(False)
+            self._side_panel_slot.show_all()
+            # Allow clicking/selecting text and Ctrl+C while the side panel is visible.
+            self.set_accept_focus(True)
+        else:
+            self._side_panel_slot.hide()
+            self._side_panel_slot.set_no_show_all(True)
+            self.set_accept_focus(False)
+            self.resize(self._compact_width, 112)
+
+    def _toggle_detach_panel(self) -> None:
+        if self._panel_detached:
+            self._dock_transcript_panel(show=True)
+        else:
+            self._detach_transcript_panel()
+
+    def _ensure_detached_window(self) -> Gtk.Window:
+        if self._detached_window is not None:
+            return self._detached_window
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        win.set_title("Vocalinux — Live Transcript")
+        win.set_default_size(620, 480)
+        win.set_accept_focus(True)
+        win.connect("delete-event", self._on_detached_window_closed)
+        self._detached_window = win
+        return win
+
+    def _detach_transcript_panel(self) -> None:
+        if self._panel_detached:
+            return
+        parent = self._transcript_panel.get_parent()
+        if parent is not None:
+            parent.remove(self._transcript_panel)
+        self._side_panel_slot.hide()
+        self._side_panel_slot.set_no_show_all(True)
+        self.set_accept_focus(False)
+        self.resize(self._compact_width, 112)
+
+        win = self._ensure_detached_window()
+        win.add(self._transcript_panel)
+        self._panel_detached = True
+        self._transcript_panel.set_detached(True)
+        win.show_all()
+        win.present()
+
+        self._syncing_panel_toggle = True
+        try:
+            self.transcript_toggle.set_active(True)
+        finally:
+            self._syncing_panel_toggle = False
+
+    def _dock_transcript_panel(self, *, show: bool) -> None:
+        if not self._panel_detached:
+            return
+        if self._detached_window is not None:
+            parent = self._transcript_panel.get_parent()
+            if parent is not None:
+                parent.remove(self._transcript_panel)
+            self._detached_window.hide()
+        self._side_panel_slot.pack_start(self._transcript_panel, True, True, 0)
+        self._panel_detached = False
+        self._transcript_panel.set_detached(False)
+
+        if show:
+            self._side_panel_slot.set_no_show_all(False)
+            self._side_panel_slot.show_all()
+            self.set_accept_focus(True)
+        else:
+            self._side_panel_slot.hide()
+            self._side_panel_slot.set_no_show_all(True)
+            self.set_accept_focus(False)
+            self.resize(self._compact_width, 112)
+
+        self._syncing_panel_toggle = True
+        try:
+            self.transcript_toggle.set_active(show)
+        finally:
+            self._syncing_panel_toggle = False
+
+    def _on_detached_window_closed(self, _win: Gtk.Window, _event: Gdk.Event) -> bool:
+        # Preserve transcript history and dock back hidden instead of destroying the widget.
+        self._dock_transcript_panel(show=False)
+        return True
+
+    def destroy_all(self) -> None:
+        """Destroy both the overlay and any detached transcript window."""
+        if self._detached_window is not None:
+            try:
+                self._detached_window.destroy()
+            except Exception:
+                pass
+            self._detached_window = None
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
     def update_elapsed(self, seconds: float) -> None:
+        self._elapsed_ms = max(0, int(seconds * 1000))
         self.elapsed_label.set_text(_format_elapsed(seconds))
 
     def update_level(self, level: float) -> None:
@@ -362,6 +889,14 @@ class SubtitleOverlay(Gtk.Window):
             show_speaker_labels=self._show_speaker_labels,
         )
         self.caption_label.set_markup(markup)
+        self._transcript_panel.update_data(
+            cues,
+            active_final,
+            active_interim,
+            active_speaker,
+            elapsed_ms=self._elapsed_ms,
+            show_speaker_labels=self._show_speaker_labels,
+        )
 
 
 class SubtitleStudioWindow(Gtk.Window):
@@ -605,6 +1140,16 @@ class SubtitleStudioWindow(Gtk.Window):
         copy_btn = Gtk.Button(label="Copy Transcript")
         copy_btn.connect("clicked", self._on_copy_transcript)
         trans_actions.pack_start(copy_btn, False, False, 0)
+
+        save_tx_btn = Gtk.Button(label="Save…")
+        save_tx_btn.set_tooltip_text("Save entire transcript as .txt, .srt, or .vtt")
+        save_tx_btn.connect("clicked", self._on_save_transcript_clicked)
+        trans_actions.pack_start(save_tx_btn, False, False, 0)
+
+        popout_btn = Gtk.Button(label="Transcript Window")
+        popout_btn.set_tooltip_text("Open detachable live transcript history window")
+        popout_btn.connect("clicked", lambda *_a: self._overlay.open_detached_transcript_window())
+        trans_actions.pack_start(popout_btn, False, False, 0)
 
         self.open_output_btn = Gtk.Button(label="Open Output Folder")
         self.open_output_btn.connect("clicked", self._on_open_output_folder)
@@ -859,6 +1404,7 @@ class SubtitleStudioWindow(Gtk.Window):
         src = self._get_source_by_id(source_id)
         output_dir = self.output_chooser.get_filename() or DEFAULT_OUTPUT_DIR
         self.transcript_buffer.set_text("")
+        self._overlay.reset_transcript_panel()
 
         session = SubtitleRecordingSession(
             self.speech_engine,
@@ -1057,6 +1603,23 @@ class SubtitleStudioWindow(Gtk.Window):
         self._overlay.set_active_source_id(new_src.id)
         return False
 
+    def _on_save_transcript_clicked(self, _btn: Gtk.Button) -> None:
+        cues = self._overlay._transcript_panel.get_export_cues()
+        if not cues:
+            self.state_label.set_text("Nothing to save yet.")
+            return
+        try:
+            saved_path = _prompt_save_transcript(
+                self, cues, include_speakers=self.speaker_check.get_active()
+            )
+            if saved_path:
+                self.state_label.set_markup(
+                    f"<b>Saved:</b> {html.escape(os.path.basename(saved_path))}"
+                )
+        except OSError as exc:
+            logger.error("Failed to save transcript: %s", exc)
+            self.state_label.set_text(f"Save failed: {exc}")
+
     def _on_copy_transcript(self, _btn: Gtk.Button) -> None:
         text = self.transcript_buffer.get_text(
             self.transcript_buffer.get_start_iter(),
@@ -1095,7 +1658,7 @@ class SubtitleStudioWindow(Gtk.Window):
         if session is not None and session.state != "idle":
             session.stop()
         try:
-            self._overlay.destroy()
+            self._overlay.destroy_all()
         except Exception:
             pass
         try:

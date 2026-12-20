@@ -154,6 +154,82 @@ def format_txt(cues: list[SubtitleCue], include_speakers: bool = True) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def filter_cues(
+    cues: list[SubtitleCue],
+    *,
+    window_seconds: Optional[int] = None,
+    now_ms: Optional[int] = None,
+    search_query: str = "",
+) -> list[SubtitleCue]:
+    """Return cues matching an optional trailing time window and search query."""
+    result = cues
+    if window_seconds is not None and window_seconds > 0:
+        if now_ms is not None:
+            ref_ms = int(now_ms)
+        elif cues:
+            ref_ms = max(cue.end_ms for cue in cues)
+        else:
+            ref_ms = 0
+        cutoff_ms = max(0, ref_ms - int(window_seconds) * 1000)
+        result = [cue for cue in result if cue.end_ms >= cutoff_ms]
+
+    query = (search_query or "").strip().casefold()
+    if query:
+        result = [
+            cue
+            for cue in result
+            if query in cue.text.casefold()
+            or (cue.speaker is not None and query in f"speaker {cue.speaker}".casefold())
+        ]
+    return list(result)
+
+
+def build_export_cues(
+    cues: list[SubtitleCue],
+    active_final: str = "",
+    active_speaker: Optional[str] = None,
+    elapsed_ms: int = 0,
+) -> list[SubtitleCue]:
+    """Return all finalized cues plus any pending finalized text line."""
+    export = list(cues)
+    tail = (active_final or "").strip()
+    if tail:
+        start_ms = export[-1].end_ms if export else max(0, int(elapsed_ms) - 1000)
+        end_ms = max(int(elapsed_ms), start_ms + 300)
+        export.append(
+            SubtitleCue(
+                index=len(export) + 1,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                text=tail,
+                speaker=active_speaker,
+            )
+        )
+    return export
+
+
+def save_transcript_to_path(
+    path: str,
+    cues: list[SubtitleCue],
+    *,
+    include_speakers: bool = True,
+) -> str:
+    """Write ``cues`` to ``path`` choosing format from extension (``.srt``, ``.vtt``, or ``.txt``)."""
+    lower = path.lower()
+    if lower.endswith(".srt"):
+        content = format_srt(cues, include_speakers=include_speakers)
+    elif lower.endswith(".vtt"):
+        content = format_vtt(cues, include_speakers=include_speakers)
+    else:
+        content = format_txt(cues, include_speakers=include_speakers)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return path
+
+
 class TranscriptWriter:
     """Thread-safe accumulator for live subtitle cues and transcript exports."""
 
