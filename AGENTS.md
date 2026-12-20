@@ -7,27 +7,9 @@ Voice dictation for Linux: GTK 3 tray app (Python) plus a Next.js marketing site
 Agents must not add themselves as commit co-authors or add `Co-authored-by`
 trailers for agents.
 
-## Critical: git worktrees for every branch and PR
+## Personal fork workflow
 
-Never create a branch, commit, or open a pull request in the primary checkout. Always use a linked git worktree so the main working tree stays on `main` and stays clean. Do not `git switch` / `git checkout` a feature branch in the primary directory, and do not leave it dirty.
-
-```bash
-git fetch origin
-git worktree add /tmp/vocalinux-<task> -b <type>/<short-name> origin/main
-
-# All edits, commits, and `gh pr create` happen inside that worktree.
-
-git worktree remove /tmp/vocalinux-<task>
-git worktree prune
-```
-
-Rules:
-
-- One worktree per branch, one branch per PR
-- Place worktrees **outside** the primary working tree (`/tmp/vocalinux-<task>` or a sibling directory such as `../.worktrees/vocalinux-<task>`)
-- Never run two tasks in the same worktree
-- Never commit directly to `main`
-- Clean up the worktree after the PR is pushed
+This is a personal fork (`dkchw/vocalinux`). Edit, commit, and push directly on `main` without creating worktrees or pull requests unless the user explicitly asks for one.
 
 ## Toolchain
 
@@ -182,9 +164,9 @@ Also: `tests/`, `docs/`, `packaging/` (AppImage, AUR, Flatpak), `scripts/`, `ins
 - Tests: `tests/test_*.py`, `test_*` functions, `unittest.TestCase` or pytest; `pytest-mock` via `mocker`
 - Markers: `@pytest.mark.slow`, `integration`, `audio` (hardware). Default timeout 10s (`pytest-timeout`)
 
-## Git and PRs
+## Git and commits
 
-Conventional Commits: `type(scope): short description` with optional body and `Fixes #123`.
+Conventional Commits: `type(scope): short description` with optional body.
 
 Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`.
 
@@ -194,14 +176,8 @@ fix(tray): resolve icon not updating on Wayland
 docs(readme): update installation instructions
 ```
 
-Branch prefixes: `feature/`, `fix/`, `docs/`, `refactor/`, `test/`, `release/` (e.g. `release/v0.7.0-beta`).
-
-- Never push to `main`. Never commit on `main`
-- Every change goes through a PR (including docs)
-- Wait for CI (`.github/workflows/unified-pipeline.yml`) before asking for merge
-- Squash merge
-- **Do not merge the PR yourself**
-- Fill `.github/PULL_REQUEST_TEMPLATE.md`
+- Work directly on `main` in this personal fork (do not open PRs unless explicitly asked).
+- Run relevant tests/linters before committing.
 
 Releases: follow `docs/RELEASE_PROCESS.md`. Version source of truth is `src/vocalinux/version.py`; sync README, `docs/INSTALL.md`, `docs/UPDATE.md`, `web/src/app/page.tsx`, `web/package.json`. Prep on `release/vX.Y.Z-PHASE`; tag **after** merge.
 

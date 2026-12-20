@@ -316,7 +316,7 @@ class SubtitleOverlay(Gtk.Window):
         if source_id and self._on_source_selected is not None:
             self._on_source_selected(source_id)
 
-    def update_status(self, state: str, *, recording_screen: bool) -> None:
+    def update_status(self, state: str, *, recording_screen: bool, saving: bool = False) -> None:
         """Update status dot and Pause/Resume label."""
         if state == "paused":
             self.status_label.set_markup(
@@ -336,7 +336,8 @@ class SubtitleOverlay(Gtk.Window):
         elif state == "preparing":
             self.status_label.set_markup("<span foreground='#7cc4ff' weight='bold'>… INIT</span>")
         elif state == "stopping":
-            self.status_label.set_markup("<span foreground='#e5a50a' weight='bold'>… SAVING</span>")
+            text = "… SAVING" if (recording_screen or saving) else "… STOPPING"
+            self.status_label.set_markup(f"<span foreground='#e5a50a' weight='bold'>{text}</span>")
         else:
             self.status_label.set_markup("<span foreground='#9ca3af' weight='bold'>○ IDLE</span>")
 
@@ -629,7 +630,7 @@ class SubtitleStudioWindow(Gtk.Window):
         self.pause_btn.connect("clicked", lambda *_a: self._on_pause_resume_clicked())
         actions.pack_start(self.pause_btn, False, False, 0)
 
-        self.stop_btn = Gtk.Button(label="Stop & Save")
+        self.stop_btn = Gtk.Button(label="Stop")
         self.stop_btn.get_style_context().add_class("destructive-action")
         self.stop_btn.set_sensitive(False)
         self.stop_btn.connect("clicked", lambda *_a: self._on_stop_clicked())
@@ -875,7 +876,9 @@ class SubtitleStudioWindow(Gtk.Window):
                 self._on_subtitle_update, c, af, ai, sp
             ),
             on_level=lambda lvl: GLib.idle_add(self._on_level_update, lvl),
-            on_state=lambda st, msg: GLib.idle_add(self._on_state_update, st, msg, record_screen),
+            on_state=lambda st, msg: GLib.idle_add(
+                self._on_state_update, st, msg, record_screen, save_transcript
+            ),
             on_elapsed=lambda secs: GLib.idle_add(self._on_elapsed_update, secs),
             on_source_changed=lambda new_src: GLib.idle_add(
                 self._on_session_source_changed, new_src
@@ -899,7 +902,11 @@ class SubtitleStudioWindow(Gtk.Window):
         )
         if self.overlay_toggle.get_active():
             self._overlay.set_sources(self._sources, src.id)
-            self._overlay.update_status("preparing", recording_screen=record_screen)
+            self._overlay.update_status(
+                "preparing",
+                recording_screen=record_screen,
+                saving=(record_screen or save_transcript),
+            )
             self._overlay.show_all()
 
         def _worker() -> None:
@@ -1013,8 +1020,18 @@ class SubtitleStudioWindow(Gtk.Window):
         self._overlay.update_elapsed(seconds)
         return False
 
-    def _on_state_update(self, state: str, message: str, record_screen: bool) -> bool:
-        self._overlay.update_status(state, recording_screen=record_screen)
+    def _on_state_update(
+        self,
+        state: str,
+        message: str,
+        record_screen: bool,
+        save_transcript: bool = False,
+    ) -> bool:
+        self._overlay.update_status(
+            state,
+            recording_screen=record_screen,
+            saving=(record_screen or save_transcript),
+        )
         if state in ("running", "paused"):
             self.pause_btn.set_sensitive(True)
             self.stop_btn.set_sensitive(True)

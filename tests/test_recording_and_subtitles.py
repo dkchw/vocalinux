@@ -403,3 +403,15 @@ def test_ephemeral_live_subtitles_creates_no_files_or_dir(tmp_path):
     assert res.txt_path is None
     assert res.cue_count == 1
     assert seen_overlays
+
+
+def test_overlay_stopping_label_distinguishes_ephemeral_from_saving():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1] / "src" / "vocalinux" / "ui" / "subtitle_overlay.py"
+    ).read_text(encoding="utf-8")
+    body = source.split("def update_status(")[1].split("\n    def ")[0]
+    assert "… STOPPING" in body
+    assert "… SAVING" in body
+    assert "recording_screen or saving" in body
