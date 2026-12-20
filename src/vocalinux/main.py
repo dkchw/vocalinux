@@ -97,7 +97,7 @@ def parse_arguments():
             "remote_api",
             "soniox",
         ],
-        help="Speech recognition engine to use (whisper_cpp default, soniox for real-time cloud STT)",
+        help="Speech recognition engine to use (soniox default, whisper_cpp/whisper/vosk/parakeet/faster_whisper/remote_api optional)",
     )
     parser.add_argument(
         "--live-subtitles",

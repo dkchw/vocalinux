@@ -27,8 +27,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional, Protocol
 
-import numpy as np
-
 from ..speech_recognition.engines.soniox_engine import SonioxRealtimeSession, SonioxTranscriptEvent
 from ..utils.host_process import host_env
 from .audio_sources import (
@@ -932,6 +930,8 @@ class LiveTranscriber:
             return
 
         # Energy-segmented chunking for non-streaming local/remote engines.
+        import numpy as np
+
         samples = np.frombuffer(pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)], dtype=np.int16)
         duration_s = samples.size / float(CAPTURE_SAMPLE_RATE) if samples.size else 0.0
         energy = float(np.abs(samples.astype(np.float32)).mean()) if samples.size else 0.0

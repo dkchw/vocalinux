@@ -18,8 +18,6 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import numpy as np
-
 from ..utils.host_process import host_env
 
 logger = logging.getLogger(__name__)
@@ -83,6 +81,8 @@ def compute_audio_level(pcm_bytes: bytes) -> float:
     usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if usable <= 0:
         return 0.0
+    import numpy as np
+
     samples = np.frombuffer(pcm_bytes[:usable], dtype=np.int16)
     if samples.size == 0:
         return 0.0
@@ -96,6 +96,8 @@ def mix_pcm_int16(first: bytes, second: bytes) -> bytes:
         return second
     if not second:
         return first
+    import numpy as np
+
     a = np.frombuffer(first[: len(first) - (len(first) % 2)], dtype=np.int16)
     b = np.frombuffer(second[: len(second) - (len(second) % 2)], dtype=np.int16)
     if a.size == 0:
@@ -431,6 +433,8 @@ class _PyAudioPcmReader:
         raw = stream.read(samples_needed, exception_on_overflow=False)
         if self._channels == 1 and self._rate == CAPTURE_SAMPLE_RATE:
             return raw
+        import numpy as np
+
         arr = np.frombuffer(raw, dtype=np.int16)
         if self._channels > 1:
             usable = arr.size - (arr.size % self._channels)

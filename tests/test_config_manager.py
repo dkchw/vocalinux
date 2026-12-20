@@ -183,15 +183,23 @@ class TestConfigManager(unittest.TestCase):
 
         importlib.reload(cm)
         self.assertEqual(
-            cm.DEFAULT_CONFIG["speech_recognition"]["engine"], "whisper_cpp"
-        )  # Default is whisper_cpp for best performance with Vulkan support
+            cm.DEFAULT_CONFIG["speech_recognition"]["engine"], "soniox"
+        )  # Default is soniox for zero-preload real-time cloud streaming
 
         # Also test the get method works - it should return a valid engine value
         config_manager = ConfigManager()
         value = config_manager.get("speech_recognition", "engine")
         self.assertIn(
             value,
-            ["vosk", "whisper", "whisper_cpp", "parakeet", "faster_whisper", "remote_api"],
+            [
+                "soniox",
+                "vosk",
+                "whisper",
+                "whisper_cpp",
+                "parakeet",
+                "faster_whisper",
+                "remote_api",
+            ],
         )
         self.assertEqual(
             config_manager.get("speech_recognition", "remote_api_model"),

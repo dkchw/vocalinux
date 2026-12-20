@@ -12,7 +12,7 @@ name: vocalinux
 base: core24  # Ubuntu 24.04 / Python 3.12 (project requires-python >=3.11)
 # Fallback version; live version is set from src/vocalinux/version.py via
 # adopt-info + craftctl set in the vocalinux part (required for craftctl).
-version: "0.17.0"
+version: "1.0.0"
 adopt-info: vocalinux
 summary: Free offline voice dictation for Linux
 description: |

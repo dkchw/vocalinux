@@ -137,7 +137,9 @@ class AutoPauseMonitor:
             return
         self._running = True
         if self._use_glib:
-            self._schedule_next_poll(immediate=True)
+            # Skip immediate startup wakeup when auto-pause is disabled.
+            enabled, _apps, _interval = self._read_config()
+            self._schedule_next_poll(immediate=enabled)
         logger.info("Auto-pause monitor started")
 
     def stop(self) -> None:
@@ -211,15 +213,19 @@ class AutoPauseMonitor:
         if not self._running or not self._use_glib:
             return
         self._cancel_timeout()
-        _, _, interval = self._read_config()
-        self._last_poll_interval = interval
+        enabled, _, interval = self._read_config()
+        self._last_poll_interval = int(interval)
         try:
             from gi.repository import GLib
         except Exception:
             logger.warning("GLib unavailable; auto-pause poller not scheduled")
             return
 
-        delay = 0 if immediate else int(interval)
+        if not enabled and not immediate:
+            # Idle backoff while disabled avoids waking the loop every 5 seconds.
+            delay = max(30, int(interval))
+        else:
+            delay = 0 if immediate else int(interval)
         # GLib.timeout_add_seconds requires >= 1 for seconds API when non-zero;
         # use timeout_add(0) equivalent via idle for immediate first check.
         if delay <= 0:

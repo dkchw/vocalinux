@@ -1122,12 +1122,10 @@ class SpeechRecognitionManager:
         self.vad_sensitivity = kwargs.get("vad_sensitivity", 3)
         self.silence_timeout = kwargs.get("silence_timeout", 2.0)
 
-        # Silero VAD (neural-network-based, falls back to amplitude if unavailable)
-        self._silero_vad = load_silero_vad()
-        if self._silero_vad is not None:
-            logger.info("Using Silero neural VAD")
-        else:
-            logger.info("Using amplitude-based VAD (install vocalinux[vad] for neural VAD)")
+        # Silero VAD is lazy-loaded on first local recording so startup (and
+        # default Soniox cloud streaming) never preloads numpy or onnxruntime.
+        self._silero_vad = None
+        self._silero_vad_loaded = False
 
         # Audio device selection (None means use system default)
         self.audio_device_index = kwargs.get("audio_device_index", None)
@@ -1216,6 +1214,22 @@ class SpeechRecognitionManager:
             self._init_soniox()
         else:
             raise ValueError(f"Unsupported speech recognition engine: {engine}")
+
+    def _ensure_silero_vad(self):
+        """Lazy-load Silero VAD only when a local recording session starts."""
+        if self.engine == "soniox":
+            return None
+        if self._silero_vad is not None:
+            return self._silero_vad
+        if self._silero_vad_loaded:
+            return None
+        self._silero_vad_loaded = True
+        self._silero_vad = load_silero_vad()
+        if self._silero_vad is not None:
+            logger.info("Using Silero neural VAD")
+        else:
+            logger.info("Using amplitude-based VAD (install vocalinux[vad] for neural VAD)")
+        return self._silero_vad
 
     def _resolve_voice_commands_enabled(self) -> bool:
         """Resolve effective voice commands state from preference and engine."""
@@ -3579,9 +3593,11 @@ class SpeechRecognitionManager:
             # ~128 ms instead of ~64 ms) with no impact on accuracy.
             silero_chunk_buf = np.array([], dtype=np.int16)
 
+            # Lazy-load Silero VAD only when actually recording with a non-Soniox engine
+            vad = self._ensure_silero_vad()
             # Reset Silero VAD state for this recording session
-            if self._silero_vad is not None:
-                self._silero_vad.reset()
+            if vad is not None:
+                vad.reset()
 
             while self.should_record:
                 try:
@@ -4292,14 +4308,16 @@ class SpeechRecognitionManager:
                 except Exception:
                     logger.debug("Error closing HTTP session during unload", exc_info=True)
                 self._http_session = None
-            if self._soniox_session is not None:
+            soniox_session = getattr(self, "_soniox_session", None)
+            if soniox_session is not None:
                 try:
-                    self._soniox_session.close()
+                    soniox_session.close()
                 except Exception:
                     logger.debug("Error closing Soniox session during unload", exc_info=True)
                 self._soniox_session = None
-            if self._soniox_engine is not None:
-                self._soniox_engine.cleanup()
+            soniox_engine = getattr(self, "_soniox_engine", None)
+            if soniox_engine is not None:
+                soniox_engine.cleanup()
                 self._soniox_engine = None
             self._model_initialized = False
 

@@ -302,12 +302,25 @@ class TestAutoPauseMonitor(unittest.TestCase):
             )
             monitor.start()
             self.assertTrue(monitor.active)
+            # Disabled monitor backs off instead of firing an immediate idle poll.
+            mock_glib.idle_add.assert_not_called()
+            mock_glib.timeout_add_seconds.assert_called_with(30, monitor._glib_poll)
+            monitor.stop()
+            mock_glib.source_remove.assert_called()
+
+            mock_glib.reset_mock()
+            enabled_monitor = apm.AutoPauseMonitor(
+                get_config=lambda: (True, ["steam"], 5.0),
+                process_snapshot=lambda: set(),
+                use_glib=True,
+            )
+            enabled_monitor.start()
             mock_glib.idle_add.assert_called()
             # Simulate the idle callback (immediate first poll)
-            result = monitor._glib_poll()
+            result = enabled_monitor._glib_poll()
             self.assertFalse(result)  # always SOURCE_REMOVE style
-            mock_glib.timeout_add_seconds.assert_called()
-            monitor.stop()
+            mock_glib.timeout_add_seconds.assert_called_with(5, enabled_monitor._glib_poll)
+            enabled_monitor.stop()
             mock_glib.source_remove.assert_called()
 
     def test_glib_poll_when_stopped_returns_false(self):

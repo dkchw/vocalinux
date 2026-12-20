@@ -105,6 +105,11 @@
   </content_rating>
 
   <releases>
+    <release version="1.0.0" date="2026-12-20">
+      <description>
+        <p>Major personal-fork release: Soniox real-time streaming as the default zero-preload engine, Live Subtitles and Screen Recording Studio with hot-swappable audio sources, ephemeral live subtitles, detachable high-contrast transcript panel with export, redesigned Settings UI with dedicated Live Subtitles page, lazy VAD/NumPy/engine probing, and removal of the upstream updater.</p>
+      </description>
+    </release>
     <release version="0.17.0" date="2026-09-16">
       <description>
         <p>Minor: Faster Whisper and Parakeet local engines, Speech Model simple setup, first-run system language, searchable open language picker, localized punctuation commands, bare function-key push-to-talk, Snap packaging with ydotool/uinput, Flatpak bundles attached by the release workflow, and XWayland/layout paste plus settings/audio fixes (HDA analog mics at native layout, native GTK OS dark/light, English-only models no longer trap other languages). This Flatpak still ships whisper.cpp only.</p>

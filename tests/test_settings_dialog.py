@@ -528,12 +528,12 @@ class TestSettingsDialogInstantApply(unittest.TestCase):
         with open(source_path, "r") as f:
             source_code = f.read()
 
-        # Reached from the Speech Model page: the detailed controls now live in the
-        # window the Advanced button opens, next to the engine picker that selects
-        # remote_api. The point of this test is that they are not exiled to the
-        # separate Advanced page, which the advanced_tab assertions below still guard.
-        self.assertIn("self.advanced_box.pack_start(self.remote_server_group", source_code)
-        self.assertIn("self.advanced_box.pack_start(self.remote_status_label", source_code)
+        # Directly on the Speech Model page (not buried in a collapsed expander
+        # and not exiled to the separate Advanced page).
+        self.assertIn("self.content_box.pack_start(self.remote_server_group", source_code)
+        self.assertIn("self.content_box.pack_start(self.remote_status_label", source_code)
+        self.assertIn("self.content_box.pack_start(self.soniox_group", source_code)
+        self.assertIn("self.content_box.pack_start(self.soniox_status_label", source_code)
         self.assertIn("self.remote_api_model_entry", source_code)
         self.assertIn("OpenAI/FunASR", source_code)
         self.assertNotIn("advanced_tab.pack_start(self.remote_server_group", source_code)
@@ -1007,8 +1007,9 @@ class TestSettingsNavigation(unittest.TestCase):
 
     def test_topic_pages_exist(self):
         for name, title in [
-            ("dictation", "Dictation"),
             ("model", "Speech Model"),
+            ("dictation", "Dictation"),
+            ("subtitles", "Live Subtitles"),
             ("audio", "Audio"),
             ("performance", "Performance"),
             ("application", "Application"),
@@ -1392,6 +1393,25 @@ class TestSettingsControlColumn(unittest.TestCase):
     def test_model_card_has_no_legend(self):
         self.assertNotIn("✓ Downloaded    ↓ Will download    ★ Recommended", self.source)
         self.assertNotIn("Tip: <b>", self.source)
+
+    def test_soniox_first_class_and_zero_preload_probes(self):
+        source = TestSettingsSearch._settings_source()
+        self.assertIn("def _is_module_available(", source)
+        self.assertIn("importlib.util.find_spec", source)
+        self.assertIn("def _entry_with_visibility_toggle(", source)
+        self.assertIn("def _build_subtitles_section(", source)
+        self.assertIn("def _build_performance_cloud_banner(", source)
+        self.assertIn("def _ensure_gpu_devices_loaded(", source)
+        self.assertIn("self._soniox_debounce_id", source)
+        self.assertIn("self._remote_debounce_id", source)
+        self.assertIn("self.content_box.reorder_child(group, 0)", source)
+        # Ensure heavy ML imports are gone from get_available_engines()
+        probe_body = source.split("def get_available_engines(")[1].split("\n# Models directory")[0]
+        self.assertNotIn("import vosk", probe_body)
+        self.assertNotIn("import whisper", probe_body)
+        self.assertNotIn("from pywhispercpp", probe_body)
+        self.assertNotIn("import sherpa_onnx", probe_body)
+        self.assertNotIn("from faster_whisper", probe_body)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ Vocalinux turns speech into typed text in whatever app has focus. It is a free, 
 
 No Voca account is required. Models download once. After that, speech-to-text stays on your machine.
 
-**Current release:** [v0.17.0](https://github.com/VocaHQ/vocalinux/releases/tag/v0.17.0). Minor: Faster Whisper and Parakeet engines, Speech Model simple setup, first-run system language, Snap with native Wayland typing, Flatpak bundles on the GitHub Release. Details: [docs/UPDATE.md](docs/UPDATE.md).
+**Current release:** [v1.0.0](https://github.com/dkchw/vocalinux/releases/tag/v1.0.0) (personal fork). Default engine is Soniox real-time streaming (zero local preload) with optional offline engines (`whisper.cpp`, Faster Whisper, Whisper, VOSK, Parakeet), Live Subtitles & Screen Recording Studio, detachable high-contrast transcript panel, redesigned Settings UI, and Nix flake packaging. Details: [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -140,7 +140,7 @@ bash /tmp/vl.sh --auto --engine=vosk                # VOSK only
 bash /tmp/vl.sh --auto --engine=parakeet            # Parakeet (CPU)
 ```
 
-For a specific release tag, see [GitHub Releases](https://github.com/VocaHQ/vocalinux/releases) or `./install.sh --tag=v0.17.0`.
+For a specific release tag, see [GitHub Releases](https://github.com/dkchw/vocalinux/releases) or `./install.sh --tag=v1.0.0`.
 
 ### Arch Linux (AUR)
 

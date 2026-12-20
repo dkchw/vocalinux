@@ -67,6 +67,17 @@ def _recv_exact(sock: socket.socket, count: int) -> bytes:
     return b"".join(chunks)
 
 
+def _xor_mask(payload: bytes, mask_key: bytes) -> bytes:
+    """Apply a 4-byte RFC 6455 XOR mask using C-speed big-int arithmetic."""
+    length = len(payload)
+    if length == 0:
+        return b""
+    repeated = (mask_key * ((length + 3) // 4))[:length]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(repeated, "big")).to_bytes(
+        length, "big"
+    )
+
+
 def _encode_ws_frame(opcode: int, payload: bytes) -> bytes:
     """Encode a single masked RFC 6455 client-to-server WebSocket frame."""
     header = bytearray([0x80 | (opcode & 0x0F)])
@@ -82,8 +93,9 @@ def _encode_ws_frame(opcode: int, payload: bytes) -> bytes:
 
     mask_key = os.urandom(4)
     header.extend(mask_key)
-    masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
-    return bytes(header) + masked
+    if length == 0:
+        return bytes(header)
+    return bytes(header) + _xor_mask(payload, mask_key)
 
 
 class _SimpleWebSocket:
@@ -259,7 +271,7 @@ class _SimpleWebSocket:
             mask_key = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length > 0 else b""
             if masked:
-                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+                payload = _xor_mask(payload, mask_key)
 
             if opcode == _OP_PING:
                 try:

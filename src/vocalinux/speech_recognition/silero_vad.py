@@ -7,8 +7,10 @@ ONNX model. Falls back gracefully when onnxruntime is unavailable.
 
 import logging
 import os
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,7 @@ class SileroVAD:
     """
 
     def __init__(self):
+        import numpy as np
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
@@ -47,10 +50,12 @@ class SileroVAD:
 
     def reset(self):
         """Reset internal LSTM state and context (call between utterances)."""
+        import numpy as np
+
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, _CONTEXT_SIZE), dtype=np.float32)
 
-    def process(self, audio_int16: np.ndarray) -> float:
+    def process(self, audio_int16: "np.ndarray") -> float:
         """Return speech probability for a 512-sample int16 chunk.
 
         Args:
@@ -62,6 +67,8 @@ class SileroVAD:
         Raises:
             ValueError: If audio_int16 length is not SILERO_CHUNK_SIZE.
         """
+        import numpy as np
+
         if len(audio_int16) != SILERO_CHUNK_SIZE:
             raise ValueError(f"Expected {SILERO_CHUNK_SIZE} samples, got {len(audio_int16)}")
         # Normalize int16 -> float32 [-1, 1]

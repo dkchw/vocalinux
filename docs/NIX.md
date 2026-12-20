@@ -23,7 +23,7 @@ nix profile install github:dkchw/vocalinux
 Verify the installation:
 ```bash
 vocalinux --version
-# Output: vocalinux 0.17.0
+# Output: vocalinux 1.0.0
 ```
 
 Start Vocalinux:

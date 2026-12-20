@@ -71,8 +71,8 @@ def _make_manager():
 
 
 class TestManagerSileroInitialization(unittest.TestCase):
-    def test_logs_when_silero_vad_loads(self):
-        """Manager initialization should report when neural VAD is active."""
+    def test_does_not_preload_silero_vad_on_init_and_lazy_loads_for_local(self):
+        """Manager init must not preload Silero VAD; local engines load on demand."""
         vad = MagicMock()
         with (
             patch.object(SpeechRecognitionManager, "_init_vosk"),
@@ -81,7 +81,7 @@ class TestManagerSileroInitialization(unittest.TestCase):
             patch(
                 "vocalinux.speech_recognition.recognition_manager.load_silero_vad",
                 return_value=vad,
-            ),
+            ) as load_mock,
             patch("vocalinux.speech_recognition.recognition_manager.logger") as logger_mock,
         ):
             mgr = SpeechRecognitionManager(
@@ -90,9 +90,29 @@ class TestManagerSileroInitialization(unittest.TestCase):
                 language="en-us",
                 defer_download=True,
             )
+            self.assertIsNone(mgr._silero_vad)
+            load_mock.assert_not_called()
 
-        self.assertIs(mgr._silero_vad, vad)
-        logger_mock.info.assert_any_call("Using Silero neural VAD")
+            loaded = mgr._ensure_silero_vad()
+            self.assertIs(loaded, vad)
+            self.assertIs(mgr._silero_vad, vad)
+            load_mock.assert_called_once()
+            logger_mock.info.assert_any_call("Using Silero neural VAD")
+
+    def test_skips_silero_vad_for_soniox(self):
+        """Default Soniox cloud streaming never loads local Silero VAD."""
+        with (
+            patch.object(SpeechRecognitionManager, "_init_soniox"),
+            patch("vocalinux.speech_recognition.recognition_manager.load_silero_vad") as load_mock,
+        ):
+            mgr = SpeechRecognitionManager(
+                engine="soniox",
+                model_size="",
+                language="auto",
+                defer_download=True,
+            )
+            self.assertIsNone(mgr._ensure_silero_vad())
+            load_mock.assert_not_called()
 
 
 def _make_pyaudio_module(stream):

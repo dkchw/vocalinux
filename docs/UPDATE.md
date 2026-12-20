@@ -20,7 +20,7 @@ The installer detects a running instance, updates in place, preserves configurat
 ```bash
 cd vocalinux
 git fetch origin
-git checkout v0.17.0
+git checkout v1.0.0
 ./install.sh
 ```
 

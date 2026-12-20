@@ -261,9 +261,11 @@ class TranscriptPanel(Gtk.Box):
         self._rendered_query = ""
         self._rendered_speakers = True
         self._had_selection = False
+        self._buffer_dirty = False
         self._default_copy_tooltip = "Copy selected text (or entire visible transcript)"
 
         _install_transcript_css(self)
+        self.connect("map", self._on_panel_mapped)
 
         # Header row: title + time-range filter + Detach/Dock button
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -366,6 +368,7 @@ class TranscriptPanel(Gtk.Box):
         self._elapsed_ms = 0
         self._rendered_cue_count = 0
         self._had_selection = False
+        self._buffer_dirty = False
         self.copy_btn.set_tooltip_text(self._default_copy_tooltip)
         self.status_label.set_text("")
         self.buffer.set_text("")
@@ -462,27 +465,12 @@ class TranscriptPanel(Gtk.Box):
         self._rendered_speakers = self._show_speaker_labels
         self._maybe_autoscroll()
 
-    def update_data(
-        self,
-        cues: list[SubtitleCue],
-        active_final: str,
-        active_interim: str,
-        active_speaker: Optional[str],
-        *,
-        elapsed_ms: int = 0,
-        show_speaker_labels: bool = True,
-    ) -> None:
-        """Incrementally update live transcript without clobbering active text selection."""
-        self._all_cues = list(cues)
-        self._active_final = active_final
-        self._active_interim = active_interim
-        self._active_speaker = active_speaker
-        if elapsed_ms > 0:
-            self._elapsed_ms = elapsed_ms
-        elif cues:
-            self._elapsed_ms = max(self._elapsed_ms, max(c.end_ms for c in cues))
-        self._show_speaker_labels = bool(show_speaker_labels)
+    def _on_panel_mapped(self, *_args: Any) -> None:
+        if self._buffer_dirty:
+            self._buffer_dirty = False
+            self._flush_buffer()
 
+    def _flush_buffer(self) -> None:
         win_id = self.window_combo.get_active_id() or "all"
         query = self.search_entry.get_text().strip()
 
@@ -513,6 +501,35 @@ class TranscriptPanel(Gtk.Box):
         if not query:
             self._replace_live_tail()
         self._maybe_autoscroll()
+
+    def update_data(
+        self,
+        cues: list[SubtitleCue],
+        active_final: str,
+        active_interim: str,
+        active_speaker: Optional[str],
+        *,
+        elapsed_ms: int = 0,
+        show_speaker_labels: bool = True,
+    ) -> None:
+        """Incrementally update live transcript without clobbering active text selection."""
+        self._all_cues = list(cues)
+        self._active_final = active_final
+        self._active_interim = active_interim
+        self._active_speaker = active_speaker
+        if elapsed_ms > 0:
+            self._elapsed_ms = elapsed_ms
+        elif cues:
+            self._elapsed_ms = max(self._elapsed_ms, max(c.end_ms for c in cues))
+        self._show_speaker_labels = bool(show_speaker_labels)
+
+        # Defer GTK TextBuffer churn while hidden/collapsed; full history is retained.
+        if not self.get_mapped():
+            self._buffer_dirty = True
+            return
+
+        self._buffer_dirty = False
+        self._flush_buffer()
 
     def _on_selection_changed(self, *_args: Any) -> None:
         self._sync_selection_feedback()
@@ -1024,6 +1041,14 @@ class SubtitleStudioWindow(Gtk.Window):
         self._session: Optional[SubtitleRecordingSession] = None
         self._last_result: Optional[SessionResult] = None
         self._syncing_source = False
+        self._latest_transcript_state: tuple[list[SubtitleCue], str, str, Optional[str]] = (
+            [],
+            "",
+            "",
+            None,
+        )
+        self._studio_transcript_dirty = False
+        self._destroyed = False
 
         self._overlay = SubtitleOverlay(
             font_size=int(self.config_manager.get("subtitle", "font_size", 20)),
@@ -1038,8 +1063,11 @@ class SubtitleStudioWindow(Gtk.Window):
         )
 
         self._build_ui()
-        self._refresh_audio_sources()
+        # Populate immediately with system default, then discover real devices off the UI thread.
+        self._apply_audio_sources(self._sources)
+        self._refresh_audio_sources_async()
         self._refresh_soniox_status()
+        self.connect("map", self._on_studio_mapped)
         self.connect("delete-event", self._on_delete_event)
 
     def _build_ui(self) -> None:
@@ -1107,11 +1135,11 @@ class SubtitleStudioWindow(Gtk.Window):
         row += 1
         grid.attach(Gtk.Label(label="Engine:", xalign=0), 0, row, 1, 1)
         self.engine_combo = Gtk.ComboBoxText()
-        active_engine = getattr(self.speech_engine, "engine", "whisper_cpp")
+        active_engine = getattr(self.speech_engine, "engine", "soniox")
         self.engine_combo.append("active", f"Active engine ({active_engine})")
         self.engine_combo.append("soniox", "Soniox Real-time (streaming)")
         saved_use_soniox = bool(
-            self.config_manager.get("subtitle", "use_soniox_when_configured", False)
+            self.config_manager.get("subtitle", "use_soniox_when_configured", True)
         )
         self.engine_combo.set_active_id(
             "soniox" if (saved_use_soniox or active_engine == "soniox") else "active"
@@ -1310,13 +1338,15 @@ class SubtitleStudioWindow(Gtk.Window):
                 "Uses chunked transcription with your configured speech engine."
             )
 
-    def _refresh_audio_sources(self) -> None:
+    def _apply_audio_sources(self, sources: list[AudioSource]) -> None:
+        if self._destroyed:
+            return
         saved_id = (
             self._session.current_source.id
             if self._session is not None
             else self.config_manager.get("subtitle", "audio_source_id", "default")
         )
-        self._sources = list_audio_sources()
+        self._sources = sources or [default_audio_source()]
         self._syncing_source = True
         try:
             self.source_combo.remove_all()
@@ -1328,6 +1358,20 @@ class SubtitleStudioWindow(Gtk.Window):
         finally:
             self._syncing_source = False
         self._overlay.set_sources(self._sources, active_id)
+
+    def _refresh_audio_sources_async(self) -> None:
+        def _apply_on_main(sources: list[AudioSource]) -> bool:
+            self._apply_audio_sources(sources)
+            return False
+
+        def _worker() -> None:
+            sources = list_audio_sources()
+            GLib.idle_add(_apply_on_main, sources)
+
+        threading.Thread(target=_worker, name="audio-source-scan", daemon=True).start()
+
+    def _refresh_audio_sources(self) -> None:
+        self._refresh_audio_sources_async()
 
     def _get_source_by_id(self, source_id: str) -> AudioSource:
         for src in self._sources:
@@ -1633,15 +1677,13 @@ class SubtitleStudioWindow(Gtk.Window):
         self.state_label.set_markup(summary)
         return False
 
-    def _on_subtitle_update(
-        self,
-        cues: list[SubtitleCue],
-        active_final: str,
-        active_interim: str,
-        active_speaker: Optional[str],
-    ) -> bool:
-        self._overlay.update_subtitle(cues, active_final, active_interim, active_speaker)
+    def _on_studio_mapped(self, *_args: Any) -> None:
+        if self._studio_transcript_dirty:
+            self._studio_transcript_dirty = False
+            self._render_studio_transcript()
 
+    def _render_studio_transcript(self) -> None:
+        cues, active_final, active_interim, active_speaker = self._latest_transcript_state
         lines: list[str] = []
         show_sp = self.speaker_check.get_active()
         for cue in cues:
@@ -1656,6 +1698,22 @@ class SubtitleStudioWindow(Gtk.Window):
         end_iter = self.transcript_buffer.get_end_iter()
         mark = self.transcript_buffer.create_mark(None, end_iter, False)
         self.transcript_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+        self.transcript_buffer.delete_mark(mark)
+
+    def _on_subtitle_update(
+        self,
+        cues: list[SubtitleCue],
+        active_final: str,
+        active_interim: str,
+        active_speaker: Optional[str],
+    ) -> bool:
+        self._overlay.update_subtitle(cues, active_final, active_interim, active_speaker)
+        self._latest_transcript_state = (cues, active_final, active_interim, active_speaker)
+        if not self.get_visible():
+            self._studio_transcript_dirty = True
+            return False
+        self._studio_transcript_dirty = False
+        self._render_studio_transcript()
         return False
 
     def _on_level_update(self, level: float) -> bool:
@@ -1755,6 +1813,7 @@ class SubtitleStudioWindow(Gtk.Window):
 
     def shutdown(self) -> None:
         """Stop any running session and destroy windows on application quit."""
+        self._destroyed = True
         session = self._session
         self._session = None
         if session is not None and session.state != "idle":

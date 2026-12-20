@@ -68,7 +68,7 @@ def normalize_sound_effect_tone(tone: Any) -> str:
 # Default configuration
 DEFAULT_CONFIG = {
     "speech_recognition": {  # Changed section name
-        "engine": "whisper_cpp",  # whisper_cpp is default; vosk/whisper/parakeet/faster_whisper/remote_api/soniox are optional
+        "engine": "soniox",  # soniox (real-time cloud STT, zero preload) is default; whisper_cpp/whisper/vosk/parakeet/faster_whisper/remote_api are optional
         "language": "auto",  # Auto-detect language (Whisper/whisper.cpp only)
         "model_size": "tiny",  # Current model size (for backward compatibility)
         "vosk_model_size": "small",  # Default model for VOSK engine
@@ -176,7 +176,7 @@ DEFAULT_CONFIG = {
         "font_size": 20,
         "opacity": 0.82,
         "show_speaker_labels": True,
-        "use_soniox_when_configured": False,
+        "use_soniox_when_configured": True,
     },
 }
 
@@ -602,7 +602,7 @@ class ConfigManager:
 
         if enabled is None:
             # Auto mode: enabled for VOSK, disabled for Whisper engines
-            engine = sr_config.get("engine", "whisper_cpp")
+            engine = sr_config.get("engine", "soniox")
             return engine == "vosk"
 
         return enabled

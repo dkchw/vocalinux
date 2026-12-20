@@ -111,7 +111,7 @@
 
           vocalinux = python.pkgs.buildPythonApplication rec {
             pname = "vocalinux";
-            version = "0.17.0";
+            version = "1.0.0";
             pyproject = true;
 
             src = ./.;

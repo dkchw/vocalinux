@@ -20,6 +20,7 @@ UX Design Notes:
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
@@ -145,13 +146,12 @@ def _resolve_audio_device_selection(
     return None
 
 
-# Define available models for each engine
+# Define available models for each engine (Soniox first as default zero-preload engine)
 ENGINE_MODELS = {
-    "vosk": [
-        "small",
-        "medium",
-        "large",
-    ],  # Note: 'large' maps to medium internally, as higher version wasn't available
+    "soniox": [],  # Soniox real-time cloud STT does not need local models
+    "whisper_cpp": [
+        *WHISPERCPP_MODEL_SIZES,
+    ],  # whisper.cpp top-level size buckets; variants are selected separately
     "whisper": [
         "tiny",
         "base",
@@ -159,12 +159,6 @@ ENGINE_MODELS = {
         "medium",
         "large",
     ],  # Add more whisper sizes if needed
-    "whisper_cpp": [
-        *WHISPERCPP_MODEL_SIZES,
-    ],  # whisper.cpp top-level size buckets; variants are selected separately
-    "parakeet": [
-        *parakeet.MODEL_SIZES,
-    ],  # Parakeet TDT 0.6B int8 bundles
     "faster_whisper": [
         "tiny",
         "base",
@@ -172,8 +166,15 @@ ENGINE_MODELS = {
         "medium",
         "large-v3",
     ],  # faster-whisper models mirror OpenAI Whisper sizes
+    "parakeet": [
+        *parakeet.MODEL_SIZES,
+    ],  # Parakeet TDT 0.6B int8 bundles
+    "vosk": [
+        "small",
+        "medium",
+        "large",
+    ],  # Note: 'large' maps to medium internally, as higher version wasn't available
     "remote_api": [],  # Remote API does not need local models
-    "soniox": [],  # Soniox real-time cloud STT does not need local models
 }
 
 # Tallest the "Unused downloads" list may grow before it starts scrolling
@@ -187,13 +188,13 @@ def _clamp_unused_downloads_height(natural_height: int) -> int:
 
 # Engine display name mapping
 ENGINE_DISPLAY_NAMES = {
-    "vosk": "Vosk",
-    "whisper": "Whisper",
-    "whisper_cpp": "whisper.cpp",
-    "parakeet": "Parakeet",
-    "faster_whisper": "Faster Whisper",
-    "remote_api": "Remote API",
     "soniox": "Soniox (Real-time)",
+    "whisper_cpp": "whisper.cpp",
+    "whisper": "Whisper",
+    "faster_whisper": "Faster Whisper",
+    "parakeet": "Parakeet",
+    "vosk": "Vosk",
+    "remote_api": "Remote API",
 }
 
 
@@ -713,67 +714,36 @@ WHISPER_MODEL_INFO = {
 }
 
 
+def _is_module_available(module_name: str) -> bool:
+    """Check whether ``module_name`` is importable without importing heavy dependencies."""
+    import importlib.util
+
+    if module_name in sys.modules:
+        return sys.modules[module_name] is not None
+    top_level = module_name.split(".", 1)[0]
+    if top_level in sys.modules and sys.modules[top_level] is None:
+        return False
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
 def get_available_engines():
     """
-    Detect which speech recognition engines are available/installed.
+    Detect which speech recognition engines are available/installed without
+    importing heavy ML runtimes (torch, pywhispercpp, vosk, sherpa-onnx).
     Returns a dictionary of engine_name -> availability (bool).
     """
     engines = {
-        "vosk": False,
-        "whisper": False,
-        "whisper_cpp": False,
-        "parakeet": False,
-        "faster_whisper": False,
-        "remote_api": False,
         "soniox": True,  # Pure stdlib TLS WebSocket; always available
+        "whisper_cpp": _is_module_available("pywhispercpp"),
+        "whisper": _is_module_available("whisper"),
+        "faster_whisper": _is_module_available("faster_whisper"),
+        "parakeet": _is_module_available("sherpa_onnx"),
+        "vosk": _is_module_available("vosk"),
+        "remote_api": _is_module_available("requests"),
     }
-
-    # Check VOSK
-    try:
-        import vosk
-
-        engines["vosk"] = True
-    except ImportError:
-        pass
-
-    # Check OpenAI Whisper
-    try:
-        import whisper
-
-        engines["whisper"] = True
-    except ImportError:
-        pass
-
-    # Check whisper.cpp (pywhispercpp)
-    try:
-        from pywhispercpp.model import Model
-
-        engines["whisper_cpp"] = True
-    except ImportError:
-        pass
-
-    # Check Parakeet (sherpa-onnx)
-    try:
-        import sherpa_onnx  # noqa: F401
-
-        engines["parakeet"] = True
-    except ImportError:
-        pass
-
-    try:
-        from faster_whisper import WhisperModel  # noqa: F401
-
-        engines["faster_whisper"] = True
-    except ImportError:
-        pass
-
-    # Remote API is always available (only requires requests package)
-    try:
-        import requests  # noqa: F401
-
-        engines["remote_api"] = True
-    except ImportError:
-        pass
 
     logger.debug(f"Available engines: {engines}")
     return engines
@@ -829,15 +799,6 @@ SETTINGS_CSS = """
 .sidebar-row:selected .sidebar-match-count {
     color: @theme_selected_fg_color;
     background-color: alpha(@theme_selected_fg_color, 0.2);
-}
-
-.sidebar-update-badge {
-    font-size: 0.75em;
-    font-weight: 600;
-    color: #ffffff;
-    background-color: #26a269;
-    border-radius: 10px;
-    padding: 1px 7px;
 }
 
 .settings-search {
@@ -2083,6 +2044,9 @@ class SettingsDialog(Gtk.Dialog):
         self._engine_for_language_memory = None
         self._applying_settings = False  # Flag to prevent recursive settings application
         self._advanced_prompt_dirty = False
+        self._soniox_debounce_id: Optional[int] = None
+        self._remote_debounce_id: Optional[int] = None
+        self._gpu_devices_loaded = False
         self._initial_page = initial_page
 
         # Setup CSS styling
@@ -2110,12 +2074,13 @@ class SettingsDialog(Gtk.Dialog):
         self.set_default_size(dialog_width, dialog_height)
         self.get_style_context().add_class("settings-dialog")
 
-        # Topic-based pages (GNOME HIG: group by topic, navigate via sidebar)
-        # Icons stick to the stock Adwaita symbolic set so they resolve on
-        # every distro (some system-monitor icons only ship with Yaru).
+        # Topic-based pages (GNOME HIG: group by topic, navigate via sidebar).
+        # Speech Model comes first so users immediately see the active engine
+        # (Soniox by default) and API key status without hunting in expanders.
         self._pages = [
-            SettingsPage("dictation", "Dictation", "input-keyboard-symbolic"),
             SettingsPage("model", "Speech Model", "audio-input-microphone-symbolic"),
+            SettingsPage("dictation", "Dictation", "input-keyboard-symbolic"),
+            SettingsPage("subtitles", "Live Subtitles", "video-display-symbolic"),
             SettingsPage("audio", "Audio", "audio-speakers-symbolic"),
             SettingsPage("performance", "Performance", "power-profile-performance-symbolic"),
             SettingsPage("application", "Application", "preferences-system-symbolic"),
@@ -2129,6 +2094,7 @@ class SettingsDialog(Gtk.Dialog):
         self.shortcuts_tab = self.dictation_page.box
         self.recognition_settings_tab = self.dictation_page.box
         self.speech_engine_tab = pages_by_name["model"].box
+        self.subtitles_tab = pages_by_name["subtitles"].box
         self.audio_tab = pages_by_name["audio"].box
         self.power_tab = pages_by_name["performance"].box
         self.general_tab = pages_by_name["application"].box
@@ -2184,14 +2150,16 @@ class SettingsDialog(Gtk.Dialog):
         # Set content_box to speech_engine_tab for backward compatibility
         self.content_box = self.speech_engine_tab
 
-        # Build UI sections into their topic pages
+        # Build UI sections into their topic pages (Speech Engine sits at top of Speech Model)
         self._build_shortcuts_section()
         self._build_recognition_section()
         self._build_simple_model_section()
         self._build_engine_section()
-        self._build_remote_server_section()
         self._build_soniox_section()
+        self._build_remote_server_section()
+        self._build_subtitles_section()
         self._build_audio_section()
+        self._build_performance_cloud_banner()
         self._build_auto_pause_section()
         self._build_model_keepalive_section()
         self._build_gpu_section()
@@ -2296,10 +2264,14 @@ class SettingsDialog(Gtk.Dialog):
             self.settings_stack.set_visible_child_name(row.page_name)
 
     def _on_settings_page_changed(self, stack, pspec):
-        """Persist deferred edits when the visible settings page changes."""
+        """Persist deferred edits and trigger lazy probes on page change."""
         visible = stack.get_visible_child_name()
         if visible != "advanced":
             self._flush_advanced_prompt_if_dirty()
+        if visible != "model":
+            self._flush_debounced_engine_entries()
+        if visible == "performance":
+            self._ensure_gpu_devices_loaded()
 
     def _open_web_url(self, url: str) -> None:
         """Open a trusted project URL in the user's default browser."""
@@ -2530,9 +2502,13 @@ class SettingsDialog(Gtk.Dialog):
         self.sound_tone_combo.connect("changed", self._on_sound_tone_changed)
         self.preview_tone_btn.connect("clicked", self._on_preview_tone_clicked)
 
-        # Populate devices
-        self._populate_audio_devices()
+        # Populate devices asynchronously so opening Settings never blocks on PortAudio
+        self.audio_device_combo.append("-1", "System Default")
+        self.audio_device_combo.set_active_id("-1")
         self.audio_device_combo.connect("changed", self._on_audio_device_changed)
+        threading.Thread(
+            target=self._scan_audio_devices_async, name="settings-audio-scan", daemon=True
+        ).start()
 
     def _build_general_section(self):
         """Build the Application page: general behavior."""
@@ -3151,8 +3127,8 @@ class SettingsDialog(Gtk.Dialog):
             self.advanced_box,
             _,
         ) = _make_expander_card(
-            "Advanced",
-            "Engine, model, and remote server",
+            "Local Model Options",
+            "Model size, specialization, and language for offline engines",
         )
         self.advanced_box.set_spacing(12)
         self.advanced_box.set_margin_top(8)
@@ -3169,16 +3145,32 @@ class SettingsDialog(Gtk.Dialog):
         group = PreferencesGroup(title="Speech Engine")
         self.engine_group = group
 
-        # Engine selection
+        # Engine selection lives directly at the top of the Speech Model page
+        # (never buried in a collapsed expander) so Soniox setup is immediate.
         self.engine_combo = Gtk.ComboBoxText()
         _style_combo(self.engine_combo)
         _prevent_scroll_on_hover(self.engine_combo)
         engine_row = PreferenceRow(
             title="Engine",
-            subtitle="Speech recognition backend",
+            subtitle="Soniox (Real-time) streams with zero local preload",
             widget=self.engine_combo,
+            keywords=("engine", "backend", "soniox", "cloud", "local", "whisper"),
         )
         group.add_row(engine_row)
+
+        self.engine_summary_label = Gtk.Label(xalign=0, wrap=True)
+        self.engine_summary_label.get_style_context().add_class("preference-row-subtitle")
+        self.engine_summary_label.set_margin_start(16)
+        self.engine_summary_label.set_margin_end(16)
+        self.engine_summary_label.set_margin_top(6)
+        self.engine_summary_label.set_margin_bottom(8)
+        group.pack_start(self.engine_summary_label, False, False, 0)
+
+        self.content_box.pack_start(group, False, False, 0)
+        self.content_box.reorder_child(group, 0)
+
+        local_group = PreferencesGroup(title="Local Model")
+        self.local_model_group = local_group
 
         # Model size selection
         self.model_combo = Gtk.ComboBoxText()
@@ -3191,7 +3183,7 @@ class SettingsDialog(Gtk.Dialog):
             widget=self.model_combo,
         )
         self.model_row.set_tooltip_text(MODEL_SIZE_TOOLTIP)
-        group.add_row(self.model_row)
+        local_group.add_row(self.model_row)
 
         # whisper.cpp specialization selection
         self.model_variant_combo = Gtk.ComboBoxText()
@@ -3204,7 +3196,7 @@ class SettingsDialog(Gtk.Dialog):
             widget=self.model_variant_combo,
         )
         self.model_variant_row.set_tooltip_text(MODEL_SPECIALIZATION_TOOLTIP)
-        group.add_row(self.model_variant_row)
+        local_group.add_row(self.model_variant_row)
 
         # Language selection (searchable: type to filter the 30+ language list)
         self.language_combo = SearchablePicker()
@@ -3222,10 +3214,10 @@ class SettingsDialog(Gtk.Dialog):
             widget=self.language_combo,
         )
         self.language_row.set_tooltip_text(LANGUAGE_TOOLTIP)
-        group.add_row(self.language_row)
+        local_group.add_row(self.language_row)
 
-        # Lives inside the revealer built above, so the Advanced switch slides it out.
-        self.advanced_box.pack_start(group, False, False, 0)
+        # Local model controls live inside the collapsible expander; cloud engines hide it.
+        self.advanced_box.pack_start(local_group, False, False, 0)
 
         # Model info card (shown below the group)
         self.model_info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -3327,10 +3319,37 @@ class SettingsDialog(Gtk.Dialog):
         self.model_variant_combo.connect("changed", self._on_model_variant_changed)
         self.language_combo.connect("changed", self._on_language_changed)
 
-    def _on_remote_api_settings_changed(self, widget):
-        """Handle remote API URL/Key/endpoint changes."""
-        if self._initializing or self._applying_settings:
-            return
+    def _entry_with_visibility_toggle(self, entry: Gtk.Entry) -> Gtk.Box:
+        """Wrap a secret Gtk.Entry with a show/hide eye toggle button."""
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_size_request(_CONTROL_WIDTH, -1)
+        entry.set_hexpand(True)
+        entry.set_visibility(False)
+        toggle = Gtk.ToggleButton()
+        toggle.set_image(Gtk.Image.new_from_icon_name("view-reveal-symbolic", Gtk.IconSize.BUTTON))
+        toggle.set_tooltip_text("Show or hide API key")
+        toggle.set_valign(Gtk.Align.CENTER)
+        toggle.get_style_context().add_class("suffix-button")
+        toggle.set_size_request(_ICON_BUTTON_WIDTH, -1)
+
+        def _on_toggled(btn: Gtk.ToggleButton) -> None:
+            visible = bool(btn.get_active())
+            entry.set_visibility(visible)
+            icon_name = "view-conceal-symbolic" if visible else "view-reveal-symbolic"
+            btn.set_image(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON))
+
+        toggle.connect("toggled", _on_toggled)
+        box.pack_start(entry, True, True, 0)
+        box.pack_start(toggle, False, False, 0)
+        return box
+
+    def _save_remote_api_settings_now(self) -> None:
+        if self._remote_debounce_id is not None:
+            try:
+                GLib.source_remove(self._remote_debounce_id)
+            except Exception:
+                pass
+            self._remote_debounce_id = None
 
         url = self.remote_api_url_entry.get_text().strip()
         key = self.remote_api_key_entry.get_text().strip()
@@ -3341,18 +3360,38 @@ class SettingsDialog(Gtk.Dialog):
         self.config_manager.set("speech_recognition", "remote_api_key", key)
         self.config_manager.set("speech_recognition", "remote_api_endpoint", endpoint)
         self.config_manager.set("speech_recognition", "remote_api_model", model)
-        self.config_manager.save_settings()
+        self.config_manager.save_config()
 
-        # Auto apply only if remote engine is currently active
-        engine_text = self.engine_combo.get_active_text()
-        engine = _engine_from_display(engine_text) if engine_text else "vosk"
-        if engine == "remote_api":
+        if self._get_selected_engine() == "remote_api":
             self._auto_apply_settings()
 
-    def _on_soniox_settings_changed(self, *_args):
-        """Persist Soniox real-time settings and auto-apply when active."""
+    def _on_remote_api_settings_changed(self, widget):
+        """Debounce remote API text edits and apply combo changes immediately."""
         if self._initializing or self._applying_settings:
             return
+        if isinstance(widget, Gtk.ComboBoxText):
+            self._save_remote_api_settings_now()
+            return
+        if self._remote_debounce_id is not None:
+            try:
+                GLib.source_remove(self._remote_debounce_id)
+            except Exception:
+                pass
+        self._remote_debounce_id = GLib.timeout_add(350, self._on_remote_debounce_fire)
+
+    def _on_remote_debounce_fire(self) -> bool:
+        self._remote_debounce_id = None
+        if not self._initializing and not self._applying_settings:
+            self._save_remote_api_settings_now()
+        return False
+
+    def _save_soniox_settings_now(self) -> None:
+        if self._soniox_debounce_id is not None:
+            try:
+                GLib.source_remove(self._soniox_debounce_id)
+            except Exception:
+                pass
+            self._soniox_debounce_id = None
 
         api_key = self.soniox_api_key_entry.get_text().strip()
         model = self.soniox_model_entry.get_text().strip() or "stt-rt-v6"
@@ -3367,14 +3406,68 @@ class SettingsDialog(Gtk.Dialog):
         self.config_manager.set("speech_recognition", "soniox_enable_diarization", diarize)
         self.config_manager.set("speech_recognition", "soniox_enable_language_id", lang_id)
         self.config_manager.set("speech_recognition", "soniox_context", context)
-        self.config_manager.save_settings()
+        self.config_manager.save_config()
+        self._refresh_soniox_key_status()
 
         if self._get_selected_engine() == "soniox":
             self._auto_apply_settings()
 
+    def _on_soniox_settings_changed(self, *args):
+        """Debounce Soniox text edits and apply switch changes immediately."""
+        if self._initializing or self._applying_settings:
+            return
+        widget = args[0] if args else None
+        if isinstance(widget, (Gtk.Switch, Gtk.ComboBoxText)):
+            self._save_soniox_settings_now()
+            return
+        if self._soniox_debounce_id is not None:
+            try:
+                GLib.source_remove(self._soniox_debounce_id)
+            except Exception:
+                pass
+        self._soniox_debounce_id = GLib.timeout_add(350, self._on_soniox_debounce_fire)
+
+    def _on_soniox_debounce_fire(self) -> bool:
+        self._soniox_debounce_id = None
+        if not self._initializing and not self._applying_settings:
+            self._save_soniox_settings_now()
+        return False
+
+    def _flush_debounced_engine_entries(self) -> None:
+        """Persist any pending debounced Soniox or Remote API text edits."""
+        if self._soniox_debounce_id is not None:
+            self._save_soniox_settings_now()
+        if self._remote_debounce_id is not None:
+            self._save_remote_api_settings_now()
+
+    def _refresh_soniox_key_status(self) -> None:
+        """Update inline Soniox status showing configured key or env fallback."""
+        if not hasattr(self, "soniox_status_label"):
+            return
+        from ..speech_recognition.engines.soniox_engine import resolve_soniox_api_key
+
+        entry_key = self.soniox_api_key_entry.get_text().strip()
+        env_key = os.environ.get("SONIOX_API_KEY", "").strip()
+        model = self.soniox_model_entry.get_text().strip() or "stt-rt-v6"
+        if entry_key:
+            self.soniox_status_label.set_markup(
+                f"<span foreground='#26a269'>✓ API key configured ({GLib.markup_escape_text(model)})</span>"
+            )
+        elif env_key:
+            self.soniox_status_label.set_markup(
+                f"<span foreground='#26a269'>✓ Using SONIOX_API_KEY from environment ({GLib.markup_escape_text(model)})</span>"
+            )
+        elif not resolve_soniox_api_key(""):
+            self.soniox_status_label.set_markup(
+                "<span foreground='#e5a50a'>⚠ No API key set — paste it above or export SONIOX_API_KEY</span>"
+            )
+
     def _on_test_soniox_connection(self, _widget):
         """Test Soniox API key and real-time WebSocket connectivity."""
         from ..speech_recognition.engines.soniox_engine import SonioxEngine, resolve_soniox_api_key
+
+        if self._soniox_debounce_id is not None:
+            self._save_soniox_settings_now()
 
         api_key = self.soniox_api_key_entry.get_text().strip()
         if not resolve_soniox_api_key(api_key):
@@ -3415,6 +3508,8 @@ class SettingsDialog(Gtk.Dialog):
 
     def _on_test_remote_connection(self, widget):
         """Test remote server connection."""
+        if self._remote_debounce_id is not None:
+            self._save_remote_api_settings_now()
         url = self.remote_api_url_entry.get_text().strip()
         if not url:
             self.remote_status_label.set_markup(
@@ -3636,7 +3731,6 @@ class SettingsDialog(Gtk.Dialog):
         self.vad_spin.connect("value-changed", self._on_vad_changed)
         self.silence_spin.connect("value-changed", self._on_silence_changed)
         self.voice_commands_switch.connect("state-set", self._on_voice_commands_toggled)
-        self.auto_capitalize_switch.connect("state-set", self._on_auto_capitalize_toggled)
 
     def _build_shortcuts_section(self):
         """Build the Keyboard Shortcuts section."""
@@ -4156,7 +4250,8 @@ class SettingsDialog(Gtk.Dialog):
         sidebar_box.pack_start(footer, False, False, 0)
 
     def _on_close_clicked(self, button):
-        """Close the dialog through the normal response path (same as title-bar X)."""
+        """Flush pending text edits and close through the normal response path."""
+        self._flush_debounced_engine_entries()
         self.response(Gtk.ResponseType.CLOSE)
 
     def _build_advanced_section(self):
@@ -4456,7 +4551,7 @@ class SettingsDialog(Gtk.Dialog):
             title="Vocalinux",
             description=(
                 "Available now on Linux (X11 and Wayland). After a model is downloaded, "
-                "speech is processed on this PC."
+                "speech is processed on this PC, or stream in real time via Soniox."
             ),
             keywords=("about", "version", "app"),
             header_icon=about_icon,
@@ -4599,6 +4694,272 @@ class SettingsDialog(Gtk.Dialog):
             return "CUDA uses NVIDIA device 0. This picker is for Vulkan builds."
         return "GPU used by the whisper.cpp Vulkan engine"
 
+    def _build_performance_cloud_banner(self) -> None:
+        """Explain when cloud engines bypass local-model performance settings."""
+        self.performance_cloud_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.performance_cloud_banner.get_style_context().add_class("info-box")
+        self.performance_cloud_banner.set_margin_start(4)
+        self.performance_cloud_banner.set_margin_end(4)
+        icon = Gtk.Image.new_from_icon_name("dialog-information-symbolic", Gtk.IconSize.MENU)
+        self.performance_cloud_banner.pack_start(icon, False, False, 0)
+        label = Gtk.Label(
+            label=(
+                "Cloud engines (Soniox / Remote API) don't preload local models or use "
+                "GPU/RAM when idle. The settings below only apply to local offline engines."
+            ),
+            xalign=0,
+            wrap=True,
+        )
+        label.get_style_context().add_class("tip-label")
+        self.performance_cloud_banner.pack_start(label, True, True, 0)
+        self.performance_cloud_banner.set_no_show_all(True)
+        self.power_tab.pack_start(self.performance_cloud_banner, False, False, 0)
+
+    def _build_subtitles_section(self) -> None:
+        """Build the Live Subtitles & Screen Recording settings page."""
+        appearance_group = PreferencesGroup(
+            title="Subtitle Overlay",
+            description="Customize the floating live subtitle bar and transcript panel.",
+            keywords=("subtitle", "overlay", "font", "opacity", "speaker", "transcript"),
+        )
+
+        self.subtitle_font_spin = Gtk.SpinButton.new_with_range(12, 42, 1)
+        _style_spin(self.subtitle_font_spin)
+        self.subtitle_font_spin.set_value(int(self.config_manager.get("subtitle", "font_size", 20)))
+        appearance_group.add_row(
+            PreferenceRow(
+                title="Font size",
+                subtitle="Caption text size in points (12–42)",
+                widget=self.subtitle_font_spin,
+                keywords=("subtitle", "font", "size", "text"),
+            )
+        )
+
+        self.subtitle_opacity_spin = Gtk.SpinButton.new_with_range(0.30, 1.00, 0.05)
+        self.subtitle_opacity_spin.set_digits(2)
+        _style_spin(self.subtitle_opacity_spin)
+        self.subtitle_opacity_spin.set_value(
+            float(self.config_manager.get("subtitle", "opacity", 0.82))
+        )
+        appearance_group.add_row(
+            PreferenceRow(
+                title="Background opacity",
+                subtitle="Overlay transparency from 0.30 (translucent) to 1.00 (solid)",
+                widget=self.subtitle_opacity_spin,
+                keywords=("subtitle", "opacity", "transparency"),
+            )
+        )
+
+        self.subtitle_speakers_switch = Gtk.Switch()
+        self.subtitle_speakers_switch.set_valign(Gtk.Align.CENTER)
+        self.subtitle_speakers_switch.set_active(
+            bool(self.config_manager.get("subtitle", "show_speaker_labels", True))
+        )
+        appearance_group.add_row(
+            PreferenceRow(
+                title="Show speaker labels",
+                subtitle="Display speaker tags when using Soniox diarization",
+                widget=self.subtitle_speakers_switch,
+                keywords=("subtitle", "speaker", "diarization", "labels"),
+            )
+        )
+        self.subtitles_tab.pack_start(appearance_group, False, False, 0)
+
+        rec_group = PreferencesGroup(
+            title="Default Mode & Recording",
+            description="Applies when opening Live Subtitles & Screen Recording Studio.",
+            keywords=("recording", "screen", "video", "mkv", "mp4", "fps", "output"),
+        )
+
+        self.subtitle_mode_combo = Gtk.ComboBoxText()
+        _style_combo(self.subtitle_mode_combo)
+        _prevent_scroll_on_hover(self.subtitle_mode_combo)
+        self.subtitle_mode_combo.append("subtitle_ephemeral", "Subtitles only (nothing saved)")
+        self.subtitle_mode_combo.append("subtitle_save", "Subtitles + save transcript")
+        self.subtitle_mode_combo.append("record_and_subtitle", "Screen recording + subtitles")
+        saved_rec = bool(self.config_manager.get("subtitle", "record_screen", True))
+        saved_tx = bool(self.config_manager.get("subtitle", "save_transcript", True))
+        if saved_rec:
+            default_mode = "record_and_subtitle"
+        elif saved_tx:
+            default_mode = "subtitle_save"
+        else:
+            default_mode = "subtitle_ephemeral"
+        self.subtitle_mode_combo.set_active_id(default_mode)
+        rec_group.add_row(
+            PreferenceRow(
+                title="Default mode",
+                subtitle="Choose whether sessions record video or stay ephemeral",
+                widget=self.subtitle_mode_combo,
+                keywords=("mode", "ephemeral", "recording", "live"),
+            )
+        )
+
+        self.subtitle_format_combo = Gtk.ComboBoxText()
+        _style_combo(self.subtitle_format_combo)
+        _prevent_scroll_on_hover(self.subtitle_format_combo)
+        self.subtitle_format_combo.append("mkv", "MKV (recommended)")
+        self.subtitle_format_combo.append("mp4", "MP4 (H.264)")
+        saved_fmt = self.config_manager.get("subtitle", "container_format", "mkv")
+        self.subtitle_format_combo.set_active_id("mp4" if saved_fmt == "mp4" else "mkv")
+        rec_group.add_row(
+            PreferenceRow(
+                title="Video format",
+                subtitle="MKV preserves recordings on interruption and supports native SRT",
+                widget=self.subtitle_format_combo,
+                keywords=("format", "mkv", "mp4", "container"),
+            )
+        )
+
+        self.subtitle_fps_combo = Gtk.ComboBoxText()
+        _style_combo(self.subtitle_fps_combo)
+        _prevent_scroll_on_hover(self.subtitle_fps_combo)
+        for fps_val in ("15", "24", "30", "60"):
+            self.subtitle_fps_combo.append(fps_val, f"{fps_val} fps")
+        saved_fps = str(int(self.config_manager.get("subtitle", "fps", 30) or 30))
+        if not self.subtitle_fps_combo.set_active_id(saved_fps):
+            self.subtitle_fps_combo.set_active_id("30")
+        rec_group.add_row(
+            PreferenceRow(
+                title="Frame rate",
+                subtitle="Screen capture frames per second",
+                widget=self.subtitle_fps_combo,
+                keywords=("fps", "frame rate", "video"),
+            )
+        )
+
+        self.subtitle_embed_switch = Gtk.Switch()
+        self.subtitle_embed_switch.set_valign(Gtk.Align.CENTER)
+        self.subtitle_embed_switch.set_active(
+            bool(self.config_manager.get("subtitle", "embed_subtitles", True))
+        )
+        rec_group.add_row(
+            PreferenceRow(
+                title="Embed subtitles in video",
+                subtitle="Mux subtitle track into the recorded video container",
+                widget=self.subtitle_embed_switch,
+                keywords=("embed", "subtitle", "track", "mux"),
+            )
+        )
+
+        self.subtitle_save_tx_switch = Gtk.Switch()
+        self.subtitle_save_tx_switch.set_valign(Gtk.Align.CENTER)
+        self.subtitle_save_tx_switch.set_active(saved_tx)
+        rec_group.add_row(
+            PreferenceRow(
+                title="Save .srt / .vtt / .txt sidecars",
+                subtitle="Write transcript files alongside recordings",
+                widget=self.subtitle_save_tx_switch,
+                keywords=("srt", "vtt", "txt", "transcript", "save"),
+            )
+        )
+
+        self.subtitle_output_chooser = Gtk.FileChooserButton(
+            title="Select Recording Output Folder",
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        self.subtitle_output_chooser.set_size_request(_CONTROL_WIDTH, -1)
+        default_dir = os.path.join(os.path.expanduser("~"), "Videos", "Vocalinux")
+        saved_dir = self.config_manager.get("subtitle", "output_dir", "") or default_dir
+        if os.path.isdir(saved_dir):
+            self.subtitle_output_chooser.set_current_folder(saved_dir)
+        rec_group.add_row(
+            PreferenceRow(
+                title="Output folder",
+                subtitle="Where recorded videos and saved transcripts are stored",
+                widget=self.subtitle_output_chooser,
+                keywords=("folder", "directory", "output", "path"),
+            )
+        )
+
+        self.subtitle_use_soniox_switch = Gtk.Switch()
+        self.subtitle_use_soniox_switch.set_valign(Gtk.Align.CENTER)
+        self.subtitle_use_soniox_switch.set_active(
+            bool(self.config_manager.get("subtitle", "use_soniox_when_configured", True))
+        )
+        rec_group.add_row(
+            PreferenceRow(
+                title="Prefer Soniox streaming",
+                subtitle="Use real-time Soniox subtitles when an API key is configured",
+                widget=self.subtitle_use_soniox_switch,
+                keywords=("soniox", "streaming", "realtime"),
+            )
+        )
+        self.subtitles_tab.pack_start(rec_group, False, False, 0)
+
+        self.subtitle_font_spin.connect("value-changed", self._on_subtitle_settings_changed)
+        self.subtitle_opacity_spin.connect("value-changed", self._on_subtitle_settings_changed)
+        self.subtitle_speakers_switch.connect("state-set", self._on_subtitle_settings_changed)
+        self.subtitle_mode_combo.connect("changed", self._on_subtitle_settings_changed)
+        self.subtitle_format_combo.connect("changed", self._on_subtitle_settings_changed)
+        self.subtitle_fps_combo.connect("changed", self._on_subtitle_settings_changed)
+        self.subtitle_embed_switch.connect("state-set", self._on_subtitle_settings_changed)
+        self.subtitle_save_tx_switch.connect("state-set", self._on_subtitle_settings_changed)
+        self.subtitle_output_chooser.connect("file-set", self._on_subtitle_settings_changed)
+        self.subtitle_use_soniox_switch.connect("state-set", self._on_subtitle_settings_changed)
+
+    def _on_subtitle_settings_changed(self, widget, *args) -> bool:
+        """Persist Live Subtitles & Screen Recording preferences immediately."""
+        if self._initializing:
+            return False
+        mode = self.subtitle_mode_combo.get_active_id() or "subtitle_ephemeral"
+        if widget is self.subtitle_mode_combo:
+            record_screen = mode == "record_and_subtitle"
+            save_tx = (
+                mode == "subtitle_save"
+                if not record_screen
+                else bool(self.subtitle_save_tx_switch.get_active())
+            )
+            if mode == "subtitle_save":
+                self.subtitle_save_tx_switch.set_active(True)
+            elif mode == "subtitle_ephemeral":
+                self.subtitle_save_tx_switch.set_active(False)
+        else:
+            record_screen = mode == "record_and_subtitle"
+            save_tx = (
+                bool(args[0])
+                if widget is self.subtitle_save_tx_switch and args
+                else bool(self.subtitle_save_tx_switch.get_active())
+            )
+
+        self.config_manager.set("subtitle", "font_size", int(self.subtitle_font_spin.get_value()))
+        self.config_manager.set(
+            "subtitle", "opacity", round(float(self.subtitle_opacity_spin.get_value()), 2)
+        )
+        speakers = (
+            bool(args[0])
+            if widget is self.subtitle_speakers_switch and args
+            else bool(self.subtitle_speakers_switch.get_active())
+        )
+        self.config_manager.set("subtitle", "show_speaker_labels", speakers)
+        self.config_manager.set("subtitle", "record_screen", record_screen)
+        self.config_manager.set(
+            "subtitle",
+            "container_format",
+            self.subtitle_format_combo.get_active_id() or "mkv",
+        )
+        self.config_manager.set(
+            "subtitle", "fps", int(self.subtitle_fps_combo.get_active_id() or "30")
+        )
+        embed = (
+            bool(args[0])
+            if widget is self.subtitle_embed_switch and args
+            else bool(self.subtitle_embed_switch.get_active())
+        )
+        self.config_manager.set("subtitle", "embed_subtitles", embed)
+        self.config_manager.set("subtitle", "save_transcript", save_tx)
+        use_soniox = (
+            bool(args[0])
+            if widget is self.subtitle_use_soniox_switch and args
+            else bool(self.subtitle_use_soniox_switch.get_active())
+        )
+        self.config_manager.set("subtitle", "use_soniox_when_configured", use_soniox)
+        chosen_dir = self.subtitle_output_chooser.get_filename()
+        if chosen_dir:
+            self.config_manager.set("subtitle", "output_dir", chosen_dir)
+        self.config_manager.save_config()
+        return False
+
     def _build_gpu_section(self):
         """Build the GPU device group on the Performance page.
 
@@ -4613,7 +4974,9 @@ class SettingsDialog(Gtk.Dialog):
             "Has no effect when pywhispercpp was built without GPU libraries."
         )
         _prevent_scroll_on_hover(self.gpu_device_combo)
-        self._populate_gpu_devices()
+        # Avoid spawning vulkaninfo while opening Settings on cloud default engine.
+        self.gpu_device_combo.append("-1", "Auto (discrete GPU)")
+        self.gpu_device_combo.set_active_id("-1")
         gpu_row = PreferenceRow(
             title="Vulkan GPU",
             subtitle=self._gpu_acceleration_subtitle(),
@@ -4624,6 +4987,18 @@ class SettingsDialog(Gtk.Dialog):
         self.power_tab.pack_start(gpu_group, False, False, 0)
 
         self.gpu_device_combo.connect("changed", self._on_advanced_param_changed)
+
+    def _ensure_gpu_devices_loaded(self) -> None:
+        """Lazily enumerate Vulkan devices the first time Performance is opened."""
+        if self._gpu_devices_loaded:
+            return
+        self._gpu_devices_loaded = True
+        was_init = self._initializing
+        self._initializing = True
+        try:
+            self._populate_gpu_devices()
+        finally:
+            self._initializing = was_init
 
     def _build_remote_server_section(self):
         """Build the Remote Server configuration section (shown when Remote API engine is selected)."""
@@ -4653,13 +5028,11 @@ class SettingsDialog(Gtk.Dialog):
         # API Key
         self.remote_api_key_entry = Gtk.Entry()
         self.remote_api_key_entry.set_placeholder_text("(optional)")
-        self.remote_api_key_entry.set_visibility(False)
         self.remote_api_key_entry.set_tooltip_text("API Key for authentication (optional)")
-        self.remote_api_key_entry.set_size_request(_CONTROL_WIDTH, -1)
         remote_key_row = PreferenceRow(
             title="API Key",
             subtitle="Authentication key (optional)",
-            widget=self.remote_api_key_entry,
+            widget=self._entry_with_visibility_toggle(self.remote_api_key_entry),
         )
         self.remote_server_group.add_row(remote_key_row)
 
@@ -4706,14 +5079,14 @@ class SettingsDialog(Gtk.Dialog):
         )
         self.remote_server_group.add_row(remote_test_row)
 
-        self.advanced_box.pack_start(self.remote_server_group, False, False, 0)
+        self.content_box.pack_start(self.remote_server_group, False, False, 0)
 
         # Status label below the group
         self.remote_status_label = Gtk.Label(label="", use_markup=True, xalign=0)
         self.remote_status_label.set_margin_start(16)
         self.remote_status_label.set_margin_top(4)
         self.remote_status_label.get_style_context().add_class("status-info")
-        self.advanced_box.pack_start(self.remote_status_label, False, False, 0)
+        self.content_box.pack_start(self.remote_status_label, False, False, 0)
 
         # Load saved values into the widgets
         saved_url = self.config_manager.get("speech_recognition", "remote_api_url", "")
@@ -4749,36 +5122,38 @@ class SettingsDialog(Gtk.Dialog):
             keywords=("soniox", "realtime", "streaming", "websocket", "api", "key", "diarization"),
         )
 
-        # API key (with SONIOX_API_KEY env fallback)
+        # API key (with SONIOX_API_KEY env fallback and visibility toggle)
         self.soniox_api_key_entry = Gtk.Entry()
         self.soniox_api_key_entry.set_placeholder_text("Uses SONIOX_API_KEY env if blank")
-        self.soniox_api_key_entry.set_visibility(False)
         self.soniox_api_key_entry.set_tooltip_text(
             "Soniox API key sent via Authorization: Bearer header. "
             "Leave empty to fall back to the SONIOX_API_KEY environment variable."
         )
-        self.soniox_api_key_entry.set_size_request(_CONTROL_WIDTH, -1)
         self.soniox_group.add_row(
             PreferenceRow(
                 title="API Key",
                 subtitle="Or set SONIOX_API_KEY in your environment",
-                widget=self.soniox_api_key_entry,
+                widget=self._entry_with_visibility_toggle(self.soniox_api_key_entry),
                 keywords=("soniox", "api", "key", "token"),
             )
         )
 
-        # Model ID
-        self.soniox_model_entry = Gtk.Entry()
+        # Model ID (editable preset dropdown)
+        self.soniox_model_combo = Gtk.ComboBoxText.new_with_entry()
+        for preset in ("stt-rt-v6", "stt-rt-v5", "stt-rt-preview"):
+            self.soniox_model_combo.append(preset, preset)
+        _style_combo(self.soniox_model_combo)
+        _prevent_scroll_on_hover(self.soniox_model_combo)
+        self.soniox_model_entry = self.soniox_model_combo.get_child()
         self.soniox_model_entry.set_placeholder_text("stt-rt-v6")
         self.soniox_model_entry.set_tooltip_text(
             "Soniox real-time model ID (e.g. stt-rt-v6, stt-rt-v5, stt-rt-preview)"
         )
-        self.soniox_model_entry.set_size_request(_CONTROL_WIDTH, -1)
         self.soniox_group.add_row(
             PreferenceRow(
                 title="Model",
                 subtitle="Real-time streaming model (default: stt-rt-v6)",
-                widget=self.soniox_model_entry,
+                widget=self.soniox_model_combo,
                 keywords=("soniox", "model", "stt-rt-v6"),
             )
         )
@@ -4853,13 +5228,13 @@ class SettingsDialog(Gtk.Dialog):
             )
         )
 
-        self.advanced_box.pack_start(self.soniox_group, False, False, 0)
+        self.content_box.pack_start(self.soniox_group, False, False, 0)
 
         self.soniox_status_label = Gtk.Label(label="", use_markup=True, xalign=0)
         self.soniox_status_label.set_margin_start(16)
         self.soniox_status_label.set_margin_top(4)
         self.soniox_status_label.get_style_context().add_class("status-info")
-        self.advanced_box.pack_start(self.soniox_status_label, False, False, 0)
+        self.content_box.pack_start(self.soniox_status_label, False, False, 0)
 
         # Load saved values
         self.soniox_api_key_entry.set_text(
@@ -4881,6 +5256,7 @@ class SettingsDialog(Gtk.Dialog):
         self.soniox_context_entry.set_text(
             self.config_manager.get("speech_recognition", "soniox_context", "") or ""
         )
+        self._refresh_soniox_key_status()
 
         self.soniox_api_key_entry.connect("changed", self._on_soniox_settings_changed)
         self.soniox_model_entry.connect("changed", self._on_soniox_settings_changed)
@@ -5128,8 +5504,8 @@ class SettingsDialog(Gtk.Dialog):
         settings = self.config_manager.get_settings()
 
         sr_settings = settings.get("speech_recognition", {})
-        engine = sr_settings.get("engine", "vosk")
-        language = sr_settings.get("language", "en-us")
+        engine = sr_settings.get("engine", "soniox")
+        language = sr_settings.get("language", "auto")
         model_size = self.config_manager.get_model_size_for_engine(engine)
         vad_sensitivity = sr_settings.get("vad_sensitivity", 3)
         silence_timeout = sr_settings.get("silence_timeout", 2.0)
@@ -5150,7 +5526,7 @@ class SettingsDialog(Gtk.Dialog):
     def _get_selected_engine(self) -> str:
         """Return the currently selected engine ID."""
         engine_text = self.engine_combo.get_active_text()
-        return _engine_from_display(engine_text) if engine_text else "vosk"
+        return _engine_from_display(engine_text) if engine_text else "soniox"
 
     def _get_selected_whispercpp_model(self) -> str:
         """Return the selected whisper.cpp model variant."""
@@ -5905,7 +6281,7 @@ class SettingsDialog(Gtk.Dialog):
 
         if voice_commands_enabled is None:
             engine_text = self.engine_combo.get_active_text()
-            engine = _engine_from_display(engine_text) if engine_text else "whisper_cpp"
+            engine = _engine_from_display(engine_text) if engine_text else "soniox"
             auto_enabled = engine == "vosk"
             self.voice_commands_switch.set_active(auto_enabled)
 
@@ -6312,7 +6688,11 @@ class SettingsDialog(Gtk.Dialog):
         return self._commit_or_restore_simple_language_entry()
 
     def _update_simple_visibility(self) -> None:
-        """Show the simple questions, with the second language only when asked for."""
+        """Show the simple questions only for local offline engines."""
+        engine = self._get_selected_engine() if hasattr(self, "engine_combo") else "whisper_cpp"
+        if engine in ("soniox", "remote_api"):
+            self.simple_group.hide()
+            return
         self.simple_group.show_all()
         wants_second = self.simple_multi_switch.get_active()
         # show_all() is a no-op on a widget flagged no_show_all, so the flag has
@@ -6328,20 +6708,48 @@ class SettingsDialog(Gtk.Dialog):
     def _update_engine_specific_ui(self):
         """Show/hide UI elements driven by the active engine."""
         engine_text = self.engine_combo.get_active_text()
-        engine = _engine_from_display(engine_text) if engine_text else "vosk"
+        engine = _engine_from_display(engine_text) if engine_text else "soniox"
         is_remote = engine == "remote_api"
         is_soniox = engine == "soniox"
+        is_cloud = is_remote or is_soniox
 
-        if is_remote or is_soniox:
+        if hasattr(self, "engine_summary_label"):
+            if is_soniox:
+                self.engine_summary_label.set_text(
+                    "Real-time cloud streaming — zero local models preloaded or downloaded."
+                )
+            elif is_remote:
+                self.engine_summary_label.set_text(
+                    "Remote HTTP server — zero local models preloaded or downloaded."
+                )
+            else:
+                self.engine_summary_label.set_text(
+                    f"Local offline engine ({_engine_display_name(engine)}) — models load on demand."
+                )
+
+        if hasattr(self, "performance_cloud_banner"):
+            if is_cloud:
+                self.performance_cloud_banner.set_no_show_all(False)
+                self.performance_cloud_banner.show_all()
+            else:
+                self.performance_cloud_banner.hide()
+                self.performance_cloud_banner.set_no_show_all(True)
+
+        if is_cloud:
             self.model_row.hide()
             self.model_variant_row.hide()
+            if self.advanced_island is not None:
+                self.advanced_island.hide()
             if self.unused_island is not None:
                 self.unused_island.hide()
             self.model_info_card.hide()
         else:
+            if self.advanced_island is not None:
+                self.advanced_island.show()
             self.model_row.show_all()
             if engine == "whisper_cpp":
                 self.model_variant_row.show_all()
+                self._ensure_gpu_devices_loaded()
             else:
                 self.model_variant_row.hide()
 
@@ -6356,11 +6764,17 @@ class SettingsDialog(Gtk.Dialog):
             if is_soniox:
                 self.soniox_group.show_all()
                 self.soniox_status_label.show()
+                self._refresh_soniox_key_status()
             else:
                 self.soniox_group.hide()
                 self.soniox_status_label.hide()
 
         self._update_simple_visibility()
+
+        if is_cloud:
+            self._update_model_picker_tooltips()
+            self._update_advanced_tab_sensitivity()
+            return
 
         self._update_model_info()
         self._refresh_unused_downloads()
@@ -6536,7 +6950,7 @@ class SettingsDialog(Gtk.Dialog):
         worker_holds_guard = False
         try:
             settings = self.get_selected_settings()
-            engine = settings.get("engine", "vosk")
+            engine = settings.get("engine", "soniox")
             model_name = settings.get("model_size", "small")
 
             # Check if model needs to be downloaded
@@ -6747,7 +7161,7 @@ class SettingsDialog(Gtk.Dialog):
         model_id = self.model_combo.get_active_id()
         language_id = self.language_combo.get_active_id()
 
-        engine = _engine_from_display(engine_text) if engine_text else "vosk"
+        engine = _engine_from_display(engine_text) if engine_text else "soniox"
         model_variant = ""
         if engine == "whisper_cpp":
             selected = self._get_selected_whispercpp_model()
@@ -7174,7 +7588,25 @@ For now, the engine has been reverted to VOSK."""
             if not self.gpu_device_combo.set_active_id(str(saved_device)):
                 self.gpu_device_combo.set_active_id("-1")
 
-    def _populate_audio_devices(self):
+    def _scan_audio_devices_async(self) -> None:
+        """Enumerate PortAudio input devices off the GTK main thread."""
+        from ..speech_recognition.recognition_manager import get_audio_input_devices
+
+        devices = get_audio_input_devices()
+        GLib.idle_add(self._apply_scanned_audio_devices, devices)
+
+    def _apply_scanned_audio_devices(self, devices: list) -> bool:
+        if not self._dialog_is_alive():
+            return False
+        was_init = self._initializing
+        self._initializing = True
+        try:
+            self._populate_audio_devices(devices=devices)
+        finally:
+            self._initializing = was_init
+        return False
+
+    def _populate_audio_devices(self, devices: Optional[list] = None):
         """Populate the audio device dropdown with available input devices."""
         from ..speech_recognition.recognition_manager import get_audio_input_devices
 
@@ -7182,7 +7614,8 @@ For now, the engine has been reverted to VOSK."""
 
         self.audio_device_combo.append("-1", "System Default")
 
-        devices = get_audio_input_devices()
+        if devices is None:
+            devices = get_audio_input_devices()
 
         for device_index, device_name, is_default in devices:
             label = device_name
@@ -7367,7 +7800,8 @@ For now, the engine has been reverted to VOSK."""
                 self.connect("destroy", self._on_dialog_destroy)
 
     def _on_dialog_destroy(self, widget):
-        """Clean up callbacks when dialog is destroyed."""
+        """Clean up callbacks and flush debounced edits when dialog is destroyed."""
+        self._flush_debounced_engine_entries()
         if hasattr(self, "speech_engine") and self.speech_engine:
             if self._on_recognition_state_changed in self.speech_engine.state_callbacks:
                 self.speech_engine.state_callbacks.remove(self._on_recognition_state_changed)
