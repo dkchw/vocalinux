@@ -472,3 +472,31 @@ def test_transcript_panel_is_toggleable_detachable_and_savable():
     assert '"live_tail_start"' in source
     assert "self.set_accept_focus(True)" in source
     assert "self._overlay.destroy_all()" in source
+
+
+def test_transcript_panel_dark_mode_selection_css_and_feedback():
+    from pathlib import Path
+
+    from vocalinux.ui.subtitle_overlay import TRANSCRIPT_PANEL_CSS, _format_selection_status
+
+    assert "textview.transcript-textview text selection" in TRANSCRIPT_PANEL_CSS
+    assert "selection:focus" in TRANSCRIPT_PANEL_CSS
+    assert "selection:backdrop" in TRANSCRIPT_PANEL_CSS
+    assert ":focus-within" not in TRANSCRIPT_PANEL_CSS  # unsupported in GTK 3 CSS
+    assert "#2563eb" in TRANSCRIPT_PANEL_CSS
+    assert "#35629a" in TRANSCRIPT_PANEL_CSS
+    assert "#ffffff" in TRANSCRIPT_PANEL_CSS
+
+    assert _format_selection_status(0) == ""
+    assert _format_selection_status(1) == "1 char selected"
+    assert _format_selection_status(42) == "42 chars selected"
+
+    source = (
+        Path(__file__).resolve().parents[1] / "src" / "vocalinux" / "ui" / "subtitle_overlay.py"
+    ).read_text(encoding="utf-8")
+    panel_src = source.split("class TranscriptPanel(")[1].split("class SubtitleOverlay(")[0]
+    assert "override_background_color" not in panel_src
+    assert "override_color" not in panel_src
+    assert "transcript-textview" in panel_src
+    assert "notify::has-selection" in panel_src
+    assert "Copied all" in panel_src

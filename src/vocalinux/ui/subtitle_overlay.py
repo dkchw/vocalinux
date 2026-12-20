@@ -115,6 +115,71 @@ TRANSCRIPT_WINDOWS: tuple[tuple[str, str], ...] = (
     ("1800", "Last 30 min"),
 )
 
+TRANSCRIPT_PANEL_CSS = """
+textview.transcript-textview {
+    background-color: rgba(23, 28, 36, 0.96);
+    color: #f2f5fa;
+    caret-color: #93c5fd;
+}
+textview.transcript-textview text {
+    background-color: rgba(23, 28, 36, 0.96);
+    color: #f2f5fa;
+    caret-color: #93c5fd;
+}
+textview.transcript-textview text selection {
+    background-color: #35629a;
+    color: #f8fafc;
+}
+textview.transcript-textview text selection:focus,
+textview.transcript-textview:focus text selection {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+textview.transcript-textview text selection:backdrop,
+textview.transcript-textview:backdrop text selection,
+textview.transcript-textview:backdrop text selection:focus {
+    background-color: #35629a;
+    color: #f8fafc;
+}
+scrolledwindow.transcript-scroll {
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 6px;
+}
+"""
+
+_TRANSCRIPT_CSS_PROVIDER: Optional[Gtk.CssProvider] = None
+_TRANSCRIPT_CSS_SCREENS: set[str] = set()
+
+
+def _install_transcript_css(widget: Gtk.Widget) -> None:
+    """Install high-contrast dark-mode selection CSS for TranscriptPanel once per screen."""
+    global _TRANSCRIPT_CSS_PROVIDER
+    screen = widget.get_screen() or Gdk.Screen.get_default()
+    if screen is None:
+        return
+    display = screen.get_display()
+    screen_key = display.get_name() if display is not None else "default"
+    if screen_key in _TRANSCRIPT_CSS_SCREENS:
+        return
+    if _TRANSCRIPT_CSS_PROVIDER is None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(TRANSCRIPT_PANEL_CSS.encode("utf-8"))
+        _TRANSCRIPT_CSS_PROVIDER = provider
+    Gtk.StyleContext.add_provider_for_screen(
+        screen,
+        _TRANSCRIPT_CSS_PROVIDER,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+    _TRANSCRIPT_CSS_SCREENS.add(screen_key)
+
+
+def _format_selection_status(char_count: int) -> str:
+    """Format a compact footer indicator for the current text selection."""
+    if char_count <= 0:
+        return ""
+    noun = "char" if char_count == 1 else "chars"
+    return f"{char_count} {noun} selected"
+
 
 def _default_transcript_dir() -> str:
     docs = os.path.join(os.path.expanduser("~"), "Documents")
@@ -195,6 +260,10 @@ class TranscriptPanel(Gtk.Box):
         self._rendered_window_id = "all"
         self._rendered_query = ""
         self._rendered_speakers = True
+        self._had_selection = False
+        self._default_copy_tooltip = "Copy selected text (or entire visible transcript)"
+
+        _install_transcript_css(self)
 
         # Header row: title + time-range filter + Detach/Dock button
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -236,6 +305,7 @@ class TranscriptPanel(Gtk.Box):
         self.scroll.set_shadow_type(Gtk.ShadowType.IN)
         self.scroll.set_min_content_width(320)
         self.scroll.set_min_content_height(180)
+        self.scroll.get_style_context().add_class("transcript-scroll")
 
         self.text_view = Gtk.TextView()
         self.text_view.set_editable(False)
@@ -245,18 +315,17 @@ class TranscriptPanel(Gtk.Box):
         self.text_view.set_right_margin(8)
         self.text_view.set_top_margin(6)
         self.text_view.set_bottom_margin(6)
-        self.text_view.override_background_color(
-            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.09, 0.11, 0.14, 0.96)
-        )
-        self.text_view.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.95, 0.96, 0.98, 1.0))
+        self.text_view.get_style_context().add_class("transcript-textview")
 
         self.buffer = self.text_view.get_buffer()
-        self.buffer.create_tag("timestamp", foreground="#94a3b8")
+        self.buffer.create_tag("timestamp", foreground="#b0bdd0")
         self.buffer.create_tag("speaker", foreground="#7cc4ff", weight=Pango.Weight.BOLD)
         self.buffer.create_tag("interim", foreground="#cbd5e1", style=Pango.Style.ITALIC)
         self._live_mark = self.buffer.create_mark(
             "live_tail_start", self.buffer.get_end_iter(), True
         )
+        self.buffer.connect("notify::has-selection", self._on_selection_changed)
+        self.buffer.connect("mark-set", self._on_buffer_mark_set)
 
         self.scroll.add(self.text_view)
         self.pack_start(self.scroll, True, True, 0)
@@ -264,7 +333,7 @@ class TranscriptPanel(Gtk.Box):
         # Footer actions: Copy, Save…, inline status
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.copy_btn = Gtk.Button(label="Copy")
-        self.copy_btn.set_tooltip_text("Copy selected text (or entire visible transcript)")
+        self.copy_btn.set_tooltip_text(self._default_copy_tooltip)
         self.copy_btn.connect("clicked", self._on_copy_clicked)
         footer.pack_start(self.copy_btn, False, False, 0)
 
@@ -296,6 +365,8 @@ class TranscriptPanel(Gtk.Box):
         self._active_speaker = None
         self._elapsed_ms = 0
         self._rendered_cue_count = 0
+        self._had_selection = False
+        self.copy_btn.set_tooltip_text(self._default_copy_tooltip)
         self.status_label.set_text("")
         self.buffer.set_text("")
         self.buffer.move_mark(self._live_mark, self.buffer.get_end_iter())
@@ -443,8 +514,32 @@ class TranscriptPanel(Gtk.Box):
             self._replace_live_tail()
         self._maybe_autoscroll()
 
-    def _on_copy_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_selection_changed(self, *_args: Any) -> None:
+        self._sync_selection_feedback()
+
+    def _on_buffer_mark_set(
+        self, _buf: Gtk.TextBuffer, _location: Gtk.TextIter, mark: Gtk.TextMark
+    ) -> None:
+        if mark.get_name() in ("insert", "selection_bound"):
+            self._sync_selection_feedback()
+
+    def _sync_selection_feedback(self) -> None:
         if self.buffer.get_has_selection():
+            start, end = self.buffer.get_selection_bounds()
+            count = abs(end.get_offset() - start.get_offset())
+            self._had_selection = True
+            self.status_label.set_text(_format_selection_status(count))
+            noun = "character" if count == 1 else "characters"
+            self.copy_btn.set_tooltip_text(f"Copy {count} selected {noun}")
+        elif self._had_selection:
+            self._had_selection = False
+            if self.status_label.get_text().endswith("selected"):
+                self.status_label.set_text("")
+            self.copy_btn.set_tooltip_text(self._default_copy_tooltip)
+
+    def _on_copy_clicked(self, _btn: Gtk.Button) -> None:
+        had_selection = bool(self.buffer.get_has_selection())
+        if had_selection:
             start, end = self.buffer.get_selection_bounds()
         else:
             start, end = self.buffer.get_start_iter(), self.buffer.get_end_iter()
@@ -452,7 +547,14 @@ class TranscriptPanel(Gtk.Box):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(text, -1)
         clipboard.store()
-        self.status_label.set_text("Copied" if text else "")
+        if not text:
+            self.status_label.set_text("")
+        elif had_selection:
+            count = len(text)
+            noun = "char" if count == 1 else "chars"
+            self.status_label.set_text(f"Copied {count} {noun}")
+        else:
+            self.status_label.set_text("Copied all")
 
     def _on_save_clicked(self, _btn: Gtk.Button) -> None:
         export_cues = self.get_export_cues()
