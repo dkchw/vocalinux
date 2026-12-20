@@ -1142,9 +1142,13 @@ class SubtitleRecordingSession:
         self._writer.reset()
         self._set_state("preparing", "Starting session…")
 
-        os.makedirs(self.output_dir, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._base_path = os.path.join(self.output_dir, f"vocalinux_{stamp}")
+        needs_disk = self.record_screen or self.save_transcript
+        if needs_disk:
+            os.makedirs(self.output_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self._base_path = os.path.join(self.output_dir, f"vocalinux_{stamp}")
+        else:
+            self._base_path = ""
         self._raw_video_path = ""
         self._raw_audio_path = ""
 
@@ -1249,7 +1253,11 @@ class SubtitleRecordingSession:
         if self._state == "idle":
             return SessionResult()
 
-        self._set_state("stopping", "Finalizing recording & subtitles…")
+        needs_disk = self.record_screen or self.save_transcript
+        self._set_state(
+            "stopping",
+            "Finalizing recording & subtitles…" if needs_disk else "Stopping live subtitles…",
+        )
         duration_s = self.elapsed_ms() / 1000.0
         self._timer_stop.set()
         if self._timer_thread is not None:
@@ -1279,7 +1287,9 @@ class SubtitleRecordingSession:
         srt_path: Optional[str] = None
         vtt_path: Optional[str] = None
         txt_path: Optional[str] = None
-        if self.save_transcript or (self.record_screen and self.embed_subtitles):
+        if self._base_path and (
+            self.save_transcript or (self.record_screen and self.embed_subtitles)
+        ):
             srt_path, vtt_path, txt_path = self._writer.save(self._base_path)
 
         final_video_path: Optional[str] = None

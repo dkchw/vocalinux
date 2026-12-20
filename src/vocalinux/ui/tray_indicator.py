@@ -315,6 +315,9 @@ class TrayIndicator:
         # Add menu items
         self._add_menu_item("Start Voice Typing", self._on_start_clicked)
         self._add_menu_item("Stop Voice Typing", self._on_stop_clicked)
+        self._live_subtitles_menu_item = self._add_menu_item(
+            "Start Live Subtitles", self._on_live_subtitles_clicked
+        )
         self._add_menu_item("Live Subtitles & Recording…", self._on_subtitle_studio_clicked)
         self._add_menu_separator()
 
@@ -793,17 +796,34 @@ class TrayIndicator:
         if self._settings_dialog is dialog:
             self._settings_dialog = None
 
+    def _on_live_subtitles_clicked(self, widget):
+        """Toggle floating live subtitles without screen recording or saving."""
+        logger.debug("Live Subtitles quick toggle clicked")
+        window = self._subtitle_window
+        if window is not None and getattr(window, "is_session_active", False):
+            window.stop_active_session()
+            return
+        self.open_subtitle_studio(show_window=False, start_ephemeral=True)
+
     def _on_subtitle_studio_clicked(self, widget):
         """Open the Live Subtitles & Screen Recording Studio window."""
         logger.debug("Live Subtitles & Recording clicked")
-        self.open_subtitle_studio()
+        self.open_subtitle_studio(show_window=True, start_ephemeral=False)
 
-    def open_subtitle_studio(self):
-        """Show or raise the Live Subtitles & Screen Recording Studio window."""
+    def _on_subtitle_session_active_changed(self, active: bool) -> None:
+        item = getattr(self, "_live_subtitles_menu_item", None)
+        if item is not None:
+            item.set_label("Stop Live Subtitles" if active else "Start Live Subtitles")
+
+    def open_subtitle_studio(self, *, show_window: bool = True, start_ephemeral: bool = False):
+        """Open the subtitle studio, or start ephemeral live subtitles directly."""
         window = self._subtitle_window
         if window is not None:
             try:
-                self._present_window(window)
+                if show_window:
+                    self._present_window(window)
+                if start_ephemeral and not getattr(window, "is_session_active", False):
+                    window.start_live_subtitles_only()
                 return False
             except Exception:
                 logger.debug("Existing subtitle studio window is gone, opening a new one")
@@ -815,16 +835,22 @@ class TrayIndicator:
             config_manager=self.config_manager,
             speech_engine=self.speech_engine,
             on_open_settings=self._show_settings_page,
+            on_session_active_changed=self._on_subtitle_session_active_changed,
         )
         window.connect("destroy", self._on_subtitle_window_destroyed)
         self._subtitle_window = window
-        window.show_all()
+        if show_window:
+            window.show_all()
+            window._update_mode_ui()
+        if start_ephemeral:
+            window.start_live_subtitles_only()
         return False
 
     def _on_subtitle_window_destroyed(self, window, *_args) -> None:
         """Drop the subtitle studio reference after it is closed."""
         if self._subtitle_window is window:
             self._subtitle_window = None
+            self._on_subtitle_session_active_changed(False)
 
     def _on_logs_clicked(self, widget):
         """Handle click on the View Logs menu item."""
