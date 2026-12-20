@@ -68,7 +68,7 @@ def normalize_sound_effect_tone(tone: Any) -> str:
 # Default configuration
 DEFAULT_CONFIG = {
     "speech_recognition": {  # Changed section name
-        "engine": "whisper_cpp",  # whisper_cpp is default; vosk/whisper/parakeet/faster_whisper/remote_api are optional
+        "engine": "whisper_cpp",  # whisper_cpp is default; vosk/whisper/parakeet/faster_whisper/remote_api/soniox are optional
         "language": "auto",  # Auto-detect language (Whisper/whisper.cpp only)
         "model_size": "tiny",  # Current model size (for backward compatibility)
         "vosk_model_size": "small",  # Default model for VOSK engine
@@ -93,6 +93,12 @@ DEFAULT_CONFIG = {
         "remote_api_key": "",  # Remote server API key (optional)
         "remote_api_endpoint": "/inference",  # Remote server API endpoint format
         "remote_api_model": "whisper-1",  # Model name sent to compatible remote APIs
+        "soniox_api_key": "",  # Soniox API key (falls back to SONIOX_API_KEY env var)
+        "soniox_model": "stt-rt-v6",  # Soniox real-time STT model ID
+        "soniox_language_hints": "",  # Optional comma-separated ISO hints (e.g. "de,en")
+        "soniox_enable_diarization": True,  # Enable speaker labels in streaming mode
+        "soniox_enable_language_id": True,  # Enable automatic language identification
+        "soniox_context": "",  # Optional comma-separated terms or context text
     },
     "audio": {
         "device_index": None,  # Audio input device index (None for system default)
@@ -158,11 +164,19 @@ DEFAULT_CONFIG = {
         "whispercpp_n_threads": 0,  # 0 = auto-detect optimal thread count; set to override
         "whispercpp_gpu_device": None,  # None = auto-select discrete GPU; int = specific device index
     },
-    "updates": {
-        # "stable" follows GitHub /releases/latest; "nightly" follows nightly-YYYY-MM-DD tags.
-        "channel": "stable",
-        # Tag last announced via desktop notification (avoids re-notifying every 6h).
-        "last_notified_version": "",
+    "subtitle": {
+        # Output directory for recordings/transcripts (empty = ~/Videos/Vocalinux)
+        "output_dir": "",
+        "container_format": "mkv",  # "mkv" or "mp4"
+        "fps": 30,
+        "audio_source_id": "default",
+        "record_screen": True,
+        "embed_subtitles": True,
+        "save_transcript": True,
+        "font_size": 20,
+        "opacity": 0.82,
+        "show_speaker_labels": True,
+        "use_soniox_when_configured": False,
     },
 }
 

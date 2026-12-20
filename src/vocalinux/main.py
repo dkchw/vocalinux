@@ -88,8 +88,21 @@ def parse_arguments():
     parser.add_argument(
         "--engine",
         type=str,
-        choices=["vosk", "whisper", "whisper_cpp", "parakeet", "faster_whisper", "remote_api"],
-        help="Speech recognition engine to use (whisper_cpp recommended for best performance)",
+        choices=[
+            "vosk",
+            "whisper",
+            "whisper_cpp",
+            "parakeet",
+            "faster_whisper",
+            "remote_api",
+            "soniox",
+        ],
+        help="Speech recognition engine to use (whisper_cpp default, soniox for real-time cloud STT)",
+    )
+    parser.add_argument(
+        "--subtitle-mode",
+        action="store_true",
+        help="Open the Live Subtitles & Screen Recording Studio on startup",
     )
     parser.add_argument("--wayland", action="store_true", help="Force Wayland compatibility mode")
     parser.add_argument(
@@ -258,13 +271,12 @@ def main():
     # another instance already holds the single-instance lock
     args = parse_arguments()
 
-    if getattr(args, "delete_model", None):
-        target = args.delete_model
-        from .utils.whispercpp_model_info import (
-            delete_model as delete_whispercpp_model,
-            is_model_downloaded as is_whispercpp_downloaded,
-            normalize_model_name as normalize_whispercpp_name,
-        )
+    delete_model = getattr(args, "delete_model", None)
+    if isinstance(delete_model, str) and delete_model:
+        target = delete_model
+        from .utils.whispercpp_model_info import delete_model as delete_whispercpp_model
+        from .utils.whispercpp_model_info import is_model_downloaded as is_whispercpp_downloaded
+        from .utils.whispercpp_model_info import normalize_model_name as normalize_whispercpp_name
 
         norm_whispercpp = normalize_whispercpp_name(target)
         if is_whispercpp_downloaded(norm_whispercpp):
@@ -505,6 +517,12 @@ def main():
             remote_api_key=saved_settings.get("remote_api_key", ""),
             remote_api_endpoint=saved_settings.get("remote_api_endpoint", "/inference"),
             remote_api_model=saved_settings.get("remote_api_model", "whisper-1"),
+            soniox_api_key=saved_settings.get("soniox_api_key", ""),
+            soniox_model=saved_settings.get("soniox_model", "stt-rt-v6"),
+            soniox_language_hints=saved_settings.get("soniox_language_hints", ""),
+            soniox_enable_diarization=saved_settings.get("soniox_enable_diarization", True),
+            soniox_enable_language_id=saved_settings.get("soniox_enable_language_id", True),
+            soniox_context=saved_settings.get("soniox_context", ""),
         )
 
         # Initialize text injection system
@@ -593,6 +611,9 @@ def main():
             speech_engine=speech_engine,
             text_injector=text_system,
         )
+
+        if getattr(args, "subtitle_mode", False) is True:
+            GLib.idle_add(indicator.open_subtitle_studio)
 
         # Start the GTK main loop
         indicator.run()

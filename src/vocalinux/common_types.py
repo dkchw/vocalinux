@@ -25,6 +25,7 @@ class EngineType(Enum):
     PARAKEET = "parakeet"
     FASTER_WHISPER = "faster_whisper"
     REMOTE_API = "remote_api"
+    SONIOX = "soniox"
 
 
 class Engine(Protocol):

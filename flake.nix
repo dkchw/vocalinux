@@ -80,7 +80,24 @@
             pkgs.wtype
             pkgs.ydotool
             pkgs.alsa-utils
+            pkgs.ffmpeg
+            pkgs.pulseaudio
+            pkgs.pipewire
+            pkgs.wf-recorder
+            pkgs.slurp
           ];
+
+          gstPlugins = with pkgs.gst_all_1; [
+            gstreamer
+            gst-plugins-base
+            gst-plugins-good
+            gst-plugins-bad
+            gst-plugins-ugly
+            gst-libav
+            pkgs.pipewire
+          ];
+
+          gstPluginPath = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins;
 
           typelibPaths = [
             "${pkgs.gtk3}/lib/girepository-1.0"
@@ -88,6 +105,8 @@
             "${pkgs.ibus}/lib/girepository-1.0"
             "${pkgs.libnotify}/lib/girepository-1.0"
             "${pkgs.gobject-introspection}/lib/girepository-1.0"
+            "${pkgs.gst_all_1.gstreamer.out}/lib/girepository-1.0"
+            "${pkgs.gst_all_1.gst-plugins-base.out}/lib/girepository-1.0"
           ];
 
           vocalinux = python.pkgs.buildPythonApplication rec {
@@ -109,6 +128,9 @@
               pkgs.libayatana-appindicator
               pkgs.ibus
               pkgs.libnotify
+              pkgs.pipewire
+              pkgs.gst_all_1.gstreamer
+              pkgs.gst_all_1.gst-plugins-base
             ];
 
             propagatedBuildInputs = with python.pkgs; [
@@ -130,6 +152,7 @@
               makeWrapperArgs+=(
                 "''${gappsWrapperArgs[@]}"
                 --prefix GI_TYPELIB_PATH : "${pkgs.lib.concatStringsSep ":" typelibPaths}"
+                --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}"
                 --prefix PATH : "${pkgs.lib.makeBinPath runtimeBins}"
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
               )
@@ -203,7 +226,24 @@
             pkgs.wtype
             pkgs.ydotool
             pkgs.alsa-utils
+            pkgs.ffmpeg
+            pkgs.pulseaudio
+            pkgs.pipewire
+            pkgs.wf-recorder
+            pkgs.slurp
           ];
+
+          gstPlugins = with pkgs.gst_all_1; [
+            gstreamer
+            gst-plugins-base
+            gst-plugins-good
+            gst-plugins-bad
+            gst-plugins-ugly
+            gst-libav
+            pkgs.pipewire
+          ];
+
+          gstPluginPath = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins;
 
           typelibPaths = [
             "${pkgs.gtk3}/lib/girepository-1.0"
@@ -211,6 +251,8 @@
             "${pkgs.ibus}/lib/girepository-1.0"
             "${pkgs.libnotify}/lib/girepository-1.0"
             "${pkgs.gobject-introspection}/lib/girepository-1.0"
+            "${pkgs.gst_all_1.gstreamer.out}/lib/girepository-1.0"
+            "${pkgs.gst_all_1.gst-plugins-base.out}/lib/girepository-1.0"
           ];
         in
         {
@@ -231,10 +273,22 @@
               pkgs.wtype
               pkgs.ydotool
               pkgs.alsa-utils
+              pkgs.ffmpeg
+              pkgs.pulseaudio
+              pkgs.pipewire
+              pkgs.wf-recorder
+              pkgs.slurp
+              pkgs.gst_all_1.gstreamer
+              pkgs.gst_all_1.gst-plugins-base
+              pkgs.gst_all_1.gst-plugins-good
+              pkgs.gst_all_1.gst-plugins-bad
+              pkgs.gst_all_1.gst-plugins-ugly
+              pkgs.gst_all_1.gst-libav
             ];
 
             shellHook = ''
               export GI_TYPELIB_PATH="${pkgs.lib.concatStringsSep ":" typelibPaths}:''${GI_TYPELIB_PATH:-}"
+              export GST_PLUGIN_SYSTEM_PATH_1_0="${gstPluginPath}:''${GST_PLUGIN_SYSTEM_PATH_1_0:-}"
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}:''${LD_LIBRARY_PATH:-}"
               export PATH="${pkgs.lib.makeBinPath runtimeBins}:''${PATH}"
               export PYTHONPATH="$PWD/src:''${PYTHONPATH:-}"

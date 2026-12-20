@@ -163,7 +163,36 @@ vocalinux --delete-model primeline/whisper-tiny-german
 
 ---
 
-## 4. Removing Development Builds & Cleaning Up
+## 5. Soniox Real-Time Speech-to-Text
+
+Vocalinux supports low-latency streaming transcription through the Soniox WebSocket API (`wss://stt-rt.soniox.com/transcribe-websocket`) using the `Authorization: Bearer` header (no extra Python dependencies required).
+
+- **Configure in GUI**: Open **Settings → Speech Model → Advanced → Engine → Soniox (Real-time)**, enter your API key (or leave blank to read `SONIOX_API_KEY`), adjust model (`stt-rt-v6` default), language hints, diarization, or custom terms, and click **Test Connection**.
+- **CLI**:
+  ```bash
+  export SONIOX_API_KEY="your-key"
+  vocalinux --engine soniox --language de
+  ```
+
+---
+
+## 6. Live Subtitles & Screen Recording Mode
+
+Open from the tray menu (**Live Subtitles & Recording…**) or launch directly:
+
+```bash
+vocalinux --subtitle-mode
+```
+
+Features:
+- **Floating always-on-top translucent subtitle overlay** (draggable, displays confirmed + live provisional text and optional speaker labels).
+- **Screen recording + live transcription**: uses `xdg-desktop-portal` ScreenCast + PipeWire + GStreamer on Wayland (KDE Plasma, GNOME, Hyprland, Sway), with `wf-recorder` and `ffmpeg` `x11grab` fallbacks.
+- **Live audio-source switching**: switch between **Microphone**, **System Audio monitor**, or **Both (Mic + System Audio mixed)** before *and during* recording without interrupting video capture.
+- **Export**: saves `.srt`, `.vtt`, and `.txt` transcripts to `~/Videos/Vocalinux/` and optionally embeds subtitles into the recorded `.mkv`/`.mp4` video.
+
+---
+
+## 7. Removing Development Builds & Cleaning Up
 
 ### 1. Remove Local `result` Symlink
 If you compiled the application locally using `nix build`:
